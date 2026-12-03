@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>333 策略交易管理</title>
+<title>333 策略交易管理（70/30 正二現金版）</title>
 <style>
 :root{--bg:#f4f5f7;--card:#fff;--tx:#1c2430;--mut:#6b7686;--bd:#e2e6ec;--pri:#2457d6;--up:#d12f2f;--dn:#1a8f4c;--warn:#8a5200;--warnbg:#fff1d6}
 @media(prefers-color-scheme:dark){:root{--bg:#10141a;--card:#1a2029;--tx:#e8edf4;--mut:#93a0b2;--bd:#2a3340;--pri:#6c93ff;--up:#ff6b6b;--dn:#4cc98a;--warn:#ffc266;--warnbg:#3a2c10}}
@@ -45,7 +45,7 @@ nav button.on{color:var(--pri);font-weight:700}
 </style>
 </head>
 <body>
-<header><b>333 策略交易管理</b><span id="hdr"></span></header>
+<header><b>333 策略（70/30 正二現金）</b><span id="hdr"></span></header>
 <main id="view"><div class="card">載入中…</div></main>
 <nav id="nav" style="display:none">
 <button data-p="home" onclick="go('home')">總覽</button>
@@ -60,7 +60,8 @@ nav button.on{color:var(--pri);font-weight:700}
 <script>
 // ===== ENGINE START =====
 // 金額一律以「分」(整數) 儲存；價格以「分」(整數，2位小數)；股數為整數。避免浮點誤差。
-const SCHEMA = 1;
+const SCHEMA = 2; // v2：70/30 正二現金版（移除 0050 配置欄位）
+const CORE_PCT = 70, CASH_PCT = 30; // 核心 00685L 70%、現金池 30%
 const TIER_KEYS = ['1','2','3','4','5'];
 const ZH = ['','一','二','三','四','五'];
 const todayStr = () => { const d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); };
@@ -94,7 +95,7 @@ function estShares(st, priceC, budgetC, mode){
   return Math.max(s,0);
 }
 
-function newState(){ return { settings:mkSettings(), cash:0, prices:{p0050:0,p685L:0,date:''}, cycles:[], positions:{}, transactions:[], rebalances:[], priceHistory:[], _newTx:[], _newPH:[] }; }
+function newState(){ return { settings:mkSettings(), cash:0, prices:{p685L:0,date:''}, cycles:[], positions:{}, transactions:[], rebalances:[], priceHistory:[], _newTx:[], _newPH:[], _purgePos:[] }; }
 const posId = (cid,key) => cid+':'+key;
 const symOf = key => key==='0050' ? '0050' : '00685L';
 function getPos(S,cid,key,create){
@@ -102,31 +103,34 @@ function getPos(S,cid,key,create){
   if(!p && create) p = S.positions[id] = {id,cycleId:cid,key,symbol:symOf(key),shares:0,cost:0};
   return p || {id,cycleId:cid,key,symbol:symOf(key),shares:0,cost:0};
 }
-function initCyclePositions(S,cid){ ['0050','core',...TIER_KEYS].forEach(k=>getPos(S,cid,k,true)); }
+function initCyclePositions(S,cid){ ['core',...TIER_KEYS].forEach(k=>getPos(S,cid,k,true)); }
 const activeCycle  = S => S.cycles.find(c=>c.status==='active');
 const currentCycle = S => S.cycles.find(c=>c.status==='active'||c.status==='rebalancing') || S.cycles[S.cycles.length-1];
 const pendingRb    = S => S.rebalances.find(r=>r.phase!=='done' && r.phase!=='cancelled');
-const slotLabel = key => key==='0050' ? '0050' : key==='core' ? '00685L 核心' : key==='main' ? '0050' : '00685L 第'+ZH[+key]+'階';
+const slotLabel = key => key==='0050' ? '舊版 0050（待清算）' : key==='core' ? '00685L 核心' : '00685L 第'+ZH[+key]+'階';
 
 // ---- 初始化 ----
 function initialize(S, f){
   if(S.cycles.length) throw new Error('已經初始化');
-  if(!(f.base>0 && f.p0050>0 && f.p685L>0)) throw new Error('基準價與兩檔價格必須大於 0');
+  if(!(f.base>0 && f.p685L>0)) throw new Error('基準價與 00685L 價格必須大於 0');
   if(f.cash<0) throw new Error('現金池不可為負');
-  S.cash=f.cash; S.prices={p0050:f.p0050,p685L:f.p685L,date:f.date};
+  S.cash=f.cash; S.prices={p685L:f.p685L,date:f.date};
   const cid=1; initCyclePositions(S,cid);
   const t0=Date.now();
+  let swingCost=0;
   f.holdings.forEach((h,i)=>{
     if(!(h.shares>0)) return;
+    if(h.key!=='core' && !TIER_KEYS.includes(h.key)) return;
     const pos=getPos(S,cid,h.key,true); const cost=h.avgCost*h.shares;
-    pos.shares=h.shares; pos.cost=cost;
+    pos.shares=h.shares; pos.cost=cost; if(h.key!=='core') swingCost+=cost;
     const rec={id:uid(),date:f.date,cycleId:cid,symbol:pos.symbol,slot:h.key,type:'init',price:h.avgCost,shares:h.shares,amount:cost,fee:0,tax:0,realized:0,cashAfter:S.cash,phase:'init',rebalanceId:null,note:'初始持倉',createdAt:t0+i};
     S.transactions.push(rec); S._newTx.push(rec);
   });
-  const mv = Object.values(S.positions).reduce((a,p)=>a+p.shares*(p.key==='0050'?f.p0050:f.p685L),0);
-  S.cycles.push({id:cid,status:'active',startDate:f.date,endDate:null,basePrice:f.base,startAssets:S.cash+mv,endAssets:null,performance:null,baseHistory:[],fromRebalance:null});
+  const mv = Object.values(S.positions).reduce((a,p)=>a+p.shares*f.p685L,0);
+  // initCash＝本週期初始現金池（現金＋已持有波段成本），用於「現金池剩餘比例」
+  S.cycles.push({id:cid,status:'active',startDate:f.date,endDate:null,basePrice:f.base,startAssets:S.cash+mv,initCash:S.cash+swingCost,endAssets:null,performance:null,baseHistory:[],fromRebalance:null});
   S.settings.reminder.anchor=f.date;
-  const ph={id:uid(),date:f.date,ts:t0,p0050:f.p0050,p685L:f.p685L}; S.priceHistory.push(ph); S._newPH.push(ph);
+  const ph={id:uid(),date:f.date,ts:t0,p685L:f.p685L}; S.priceHistory.push(ph); S._newPH.push(ph);
 }
 
 // ---- 交易帳本（唯一入口，所有交易都要經過這裡） ----
@@ -193,14 +197,18 @@ function buildSuggestions(S){
   return {cyc,p,th,levels,buys,sells,dual:buys.length>0&&sells.length>0,perSlot,empty};
 }
 function summarize(S){
-  const r={mv0050:0,mvCore:0,mvSwing:0,c0050:0,cCore:0,cSwing:0};
-  Object.values(S.positions).forEach(p=>{ if(p.shares<=0) return; const mv=p.shares*(p.key==='0050'?S.prices.p0050:S.prices.p685L);
-    if(p.key==='0050'){r.mv0050+=mv;r.c0050+=p.cost;} else if(p.key==='core'){r.mvCore+=mv;r.cCore+=p.cost;} else {r.mvSwing+=mv;r.cSwing+=p.cost;} });
-  r.cash=S.cash; r.total=S.cash+r.mv0050+r.mvCore+r.mvSwing;
+  const r={mvLegacy:0,mvCore:0,mvSwing:0,cLegacy:0,cCore:0,cSwing:0,legacyShares:0};
+  Object.values(S.positions).forEach(p=>{ if(p.shares<=0) return;
+    if(p.key==='0050'){ // 舊版殘留持倉（僅供清算）：無 0050 價格時以成本估值
+      const p0=S.prices.p0050>0?S.prices.p0050:Math.round(p.cost/p.shares); r.mvLegacy+=p.shares*p0; r.cLegacy+=p.cost; r.legacyShares+=p.shares; return; }
+    const mv=p.shares*S.prices.p685L;
+    if(p.key==='core'){r.mvCore+=mv;r.cCore+=p.cost;} else {r.mvSwing+=mv;r.cSwing+=p.cost;} });
+  r.cash=S.cash; r.total=S.cash+r.mvLegacy+r.mvCore+r.mvSwing;
   const cyc=currentCycle(S); r.realizedAll=0; r.realizedCycle=0; r.realizedCore=0; r.realizedSwing=0; r.feesAll=0;
   S.transactions.forEach(t=>{ r.realizedAll+=t.realized; r.feesAll+=t.fee+t.tax; if(cyc&&t.cycleId===cyc.id) r.realizedCycle+=t.realized; if(t.slot==='core') r.realizedCore+=t.realized; if(TIER_KEYS.includes(t.slot)) r.realizedSwing+=t.realized; });
-  r.unr0050=r.mv0050-r.c0050; r.unrCore=r.mvCore-r.cCore; r.unrSwing=r.mvSwing-r.cSwing; r.unrAll=r.unr0050+r.unrCore+r.unrSwing;
-  const pc=x=>r.total>0?x/r.total*100:0; r.pc={a:pc(r.mv0050),core:pc(r.mvCore),swing:pc(r.mvSwing),cash:pc(r.cash)};
+  r.unrLegacy=r.mvLegacy-r.cLegacy; r.unrCore=r.mvCore-r.cCore; r.unrSwing=r.mvSwing-r.cSwing; r.unrAll=r.unrLegacy+r.unrCore+r.unrSwing;
+  const pc=x=>r.total>0?x/r.total*100:0; r.pc={legacy:pc(r.mvLegacy),core:pc(r.mvCore),swing:pc(r.mvSwing),cash:pc(r.cash)};
+  r.exposure=r.pc.core+r.pc.swing; // 正二總曝險（00685L 市值 ÷ 總資產）
   return r;
 }
 // ---- 提醒 ----
@@ -218,28 +226,32 @@ function reminderStatus(S,today){
 
 // ---- 完整再平衡 ----
 function getRb(S,id){ const r=S.rebalances.find(x=>x.id===id); if(!r) throw new Error('找不到再平衡紀錄'); return r; }
+// 70/30：清算後可用資金的 70% 重新配置為 00685L 核心（買進手續費含在 70% 預算內），其餘保留為現金池
 function computePlan(S,cashC,refs){
-  const st=S.settings, third=Math.floor(cashC/3);
-  const items=[{key:'0050',refPrice:refs.p0050},{key:'core',refPrice:refs.p685L}].map(x=>{
-    const sh=estShares(st,x.refPrice,third,st.lotMode), amt=sh*x.refPrice, fee=sh?calcBuyFee(st.fees,amt,sh):0;
-    return {key:x.key,symbol:symOf(x.key),refPrice:x.refPrice,targetAmount:third,plannedShares:sh,estCost:amt+fee,filled:0,txIds:[]}; });
-  return {total:cashC,third,items,cashKeep:cashC-items.reduce((a,i)=>a+i.estCost,0)};
+  const st=S.settings, coreTarget=Math.floor(cashC*CORE_PCT/100);
+  const sh=estShares(st,refs.p685L,coreTarget,st.lotMode), amt=sh*refs.p685L, fee=sh?calcBuyFee(st.fees,amt,sh):0;
+  const item={key:'core',symbol:'00685L',refPrice:refs.p685L,targetAmount:coreTarget,plannedShares:sh,estCost:amt+fee,filled:0,txIds:[]};
+  return {total:cashC,coreTarget,cashTarget:cashC-coreTarget,items:[item],cashKeep:cashC-item.estCost};
 }
+const legacyOf=(S,cid)=>getPos(S,cid,'0050');
 function rbPreview(S,refs){
-  const cyc=activeCycle(S), st=S.settings; const items=[]; let cashAfter=S.cash, oldTotal=S.cash, pnl=0;
+  const cyc=activeCycle(S), st=S.settings; const items=[]; let cashAfter=S.cash, oldTotal=S.cash, pnl=0, mvCore=0, mvSwing=0, mvLegacy=0, liqGross=0, liqCost=0;
+  if(legacyOf(S,cyc.id).shares>0 && !(refs.p0050>0)) throw new Error('舊版 0050 殘留持倉需要 0050 參考價才能試算');
   ['0050','core',...TIER_KEYS].forEach(k=>{ const p=getPos(S,cyc.id,k); if(p.shares<=0) return; const price=k==='0050'?refs.p0050:refs.p685L;
     const gross=price*p.shares, fee=calcSellFee(st.fees,gross,p.shares), tax=calcTax(st.fees,gross), net=gross-fee-tax;
-    items.push({key:k,shares:p.shares,price,gross,fee,tax,net,pnl:net-p.cost,cost:p.cost}); cashAfter+=net; oldTotal+=gross; pnl+=net-p.cost; });
+    items.push({key:k,shares:p.shares,price,gross,fee,tax,net,pnl:net-p.cost,cost:p.cost}); cashAfter+=net; oldTotal+=gross; pnl+=net-p.cost; liqGross+=gross; liqCost+=fee+tax;
+    if(k==='0050') mvLegacy+=gross; else if(k==='core') mvCore+=gross; else mvSwing+=gross; });
   const realizedCycle=S.transactions.filter(t=>t.cycleId===cyc.id).reduce((a,t)=>a+t.realized,0);
-  return {items,cashAfter,oldTotal,estPnl:pnl,realizedCycle,plan:computePlan(S,cashAfter,refs),newBase:refs.p685L,th:thresholds(refs.p685L)};
+  return {items,cash:S.cash,cashAfter,oldTotal,estPnl:pnl,realizedCycle,mvCore,mvSwing,mvLegacy,liqGross,liqCost,plan:computePlan(S,cashAfter,refs),newBase:refs.p685L,th:thresholds(refs.p685L)};
 }
 function rbStart(S,refs,date){
   const cyc=activeCycle(S); if(!cyc) throw new Error('沒有進行中的週期'); if(pendingRb(S)) throw new Error('已有進行中的再平衡');
-  if(!(refs.p0050>0&&refs.p685L>0)) throw new Error('請輸入兩檔參考價格');
+  if(!(refs.p685L>0)) throw new Error('請輸入 00685L 參考價格');
+  if(legacyOf(S,cyc.id).shares>0 && !(refs.p0050>0)) throw new Error('舊版 0050 殘留持倉需要 0050 參考價格');
   const items=[]; ['0050','core',...TIER_KEYS].forEach(k=>{ const p=getPos(S,cyc.id,k); if(p.shares>0) items.push({key:k,symbol:p.symbol,shares:p.shares,remaining:p.shares,refPrice:k==='0050'?refs.p0050:refs.p685L,txIds:[]}); });
   const id=S.rebalances.reduce((m,r)=>Math.max(m,r.id),0)+1;
   const oldTotal=S.cash+items.reduce((a,i)=>a+i.shares*i.refPrice,0);
-  const rb={id,date,oldCycleId:cyc.id,phase:'liquidating',refs:{p0050:refs.p0050,p685L:refs.p685L},items,oldTotal,oldRealized:0,cashAfterLiq:null,newCycleId:S.cycles.reduce((m,c)=>Math.max(m,c.id),0)+1,plan:null,allocTxIds:[],liqTxIds:[],newBase:null,newStartAssets:null,createdAt:Date.now()};
+  const rb={id,date,oldCycleId:cyc.id,phase:'liquidating',refs:{p0050:refs.p0050>0?refs.p0050:0,p685L:refs.p685L},items,oldTotal,oldRealized:0,cashAfterLiq:null,newCycleId:S.cycles.reduce((m,c)=>Math.max(m,c.id),0)+1,plan:null,allocTxIds:[],liqTxIds:[],newBase:null,newStartAssets:null,createdAt:Date.now()};
   cyc.status='rebalancing'; S.rebalances.push(rb);
   if(!items.length) rbEnterAllocation(S,rb);
   return rb;
@@ -261,8 +273,8 @@ function rbLiquidate(S,rbId,t){
 function rbReplan(S,rbId,refs){
   const rb=getRb(S,rbId); if(rb.phase!=='allocating') throw new Error('目前不在配置階段');
   if(rb.allocTxIds.length) throw new Error('已有配置成交紀錄，無法重新試算');
-  if(!(refs.p0050>0&&refs.p685L>0)) throw new Error('價格必須大於 0');
-  rb.refs={p0050:refs.p0050,p685L:refs.p685L}; rb.plan=computePlan(S,rb.cashAfterLiq,rb.refs);
+  if(!(refs.p685L>0)) throw new Error('價格必須大於 0');
+  rb.refs={p0050:rb.refs.p0050||0,p685L:refs.p685L}; rb.plan=computePlan(S,rb.cashAfterLiq,rb.refs);
 }
 function rbAllocate(S,rbId,t){
   const rb=getRb(S,rbId); if(rb.phase!=='allocating') throw new Error('目前不在配置階段');
@@ -278,6 +290,8 @@ function rbConfirmAlloc(S,rbId){
 function rbFinalize(S,rbId,newBaseC,date){
   const rb=getRb(S,rbId); if(rb.phase!=='awaiting_cycle') throw new Error('尚未完成清算與重新配置，不可建立新週期');
   if(rb.items.some(i=>i.remaining>0)) throw new Error('仍有未清算持倉');
+  if(Object.values(S.positions).some(p=>p.cycleId===rb.oldCycleId&&p.shares>0)) throw new Error('舊週期仍有持倉，尚未完成清算');
+  if(rb.plan.items.some(i=>i.plannedShares>0&&i.filled===0)) throw new Error('新配置尚未成交，不可建立新週期');
   if(!(newBaseC>0)) throw new Error('新基準價必須大於 0');
   const old=S.cycles.find(c=>c.id===rb.oldCycleId);
   const realized=S.transactions.filter(t=>t.cycleId===old.id).reduce((a,t)=>a+t.realized,0);
@@ -285,13 +299,36 @@ function rbFinalize(S,rbId,newBaseC,date){
   old.performance={realized,returnPct:old.startAssets>0?(old.endAssets/old.startAssets-1)*100:0,days:daysBetween(old.startDate,date),rebalanceId:rb.id};
   initCyclePositions(S,rb.newCycleId);
   const startAssets=S.cash+Object.values(S.positions).filter(p=>p.cycleId===rb.newCycleId).reduce((a,p)=>a+p.cost,0);
-  S.cycles.push({id:rb.newCycleId,status:'active',startDate:date,endDate:null,basePrice:newBaseC,startAssets,endAssets:null,performance:null,baseHistory:[],fromRebalance:rb.id});
+  S.cycles.push({id:rb.newCycleId,status:'active',startDate:date,endDate:null,basePrice:newBaseC,startAssets,initCash:S.cash,endAssets:null,performance:null,baseHistory:[],fromRebalance:rb.id});
   rb.phase='done'; rb.newBase=newBaseC; rb.newStartAssets=startAssets; rb.completedAt=Date.now(); rb.completedDate=date;
   S.settings.reminder.anchor=date;
 }
 function rbCancel(S,rbId){
   const rb=getRb(S,rbId); if(rb.phase!=='liquidating'||rb.liqTxIds.length) throw new Error('已有成交紀錄，不可取消；請完成再平衡');
   rb.phase='cancelled'; const c=S.cycles.find(x=>x.id===rb.oldCycleId); c.status='active';
+}
+// ---- 各週期最大資產回撤：回放交易與價格歷史（資金調整不計入損益） ----
+function cycleDrawdown(S,c){
+  const rbs=S.rebalances||[];
+  const sRb=c.fromRebalance!=null?rbs.find(r=>r.id===c.fromRebalance):null;
+  const eRb=(c.performance&&c.performance.rebalanceId!=null)?rbs.find(r=>r.id===c.performance.rebalanceId):null;
+  const t0=(sRb&&sRb.completedAt)?sRb.completedAt:-Infinity, t1=(eRb&&eRb.completedAt)?eRb.completedAt:Infinity;
+  const ev=[]; S.transactions.forEach(t=>ev.push({ts:t.createdAt,tx:t})); S.priceHistory.forEach(p=>ev.push({ts:p.ts,ph:p}));
+  ev.sort((a,b)=>a.ts-b.ts);
+  let cash=S.cash; const f=S.transactions[0];
+  if(f) cash=f.cashAfter+(f.type==='buy'?(f.amount+f.fee):f.type==='sell'?-(f.amount-f.fee-f.tax):f.type==='cash'?-f.amount:0);
+  let adj=0, sh=0, sh0=0, p=0, p0=0, peak=0, maxDD=0, atPeak=0, atTrough=0, n=0;
+  ev.forEach(e=>{
+    if(e.tx){ const t=e.tx; cash=t.cashAfter;
+      if(t.type==='cash') adj+=t.amount;
+      else{ if(t.cycleId===c.id){ const d=(t.type==='sell'?-t.shares:t.shares); if(t.symbol==='0050') sh0+=d; else sh+=d; }
+        if(t.type==='buy'||t.type==='sell'){ if(t.symbol==='0050') p0=t.price; else p=t.price; } } }
+    else { if(e.ph.p685L>0) p=e.ph.p685L; if(e.ph.p0050>0) p0=e.ph.p0050; }
+    if(e.ts<t0||e.ts>t1||!(p>0)||(sh0>0&&!(p0>0))) return;
+    const v=cash-adj+sh*p+sh0*p0; if(v>peak) peak=v;
+    const dd=peak>0?(peak-v)/peak*100:0; if(dd>maxDD){ maxDD=dd; atPeak=peak; atTrough=v; } n++;
+  });
+  return {maxDD,peak:atPeak,trough:atTrough,points:n};
 }
 // ===== ENGINE END =====
 
@@ -300,33 +337,40 @@ function runEngineTests(){
   const R=[]; const ok=(name,cond,detail)=>R.push({name,pass:!!cond,detail:detail||''});
   const C=x=>Math.round(x*100);
   const throws=fn=>{ try{fn();return false;}catch(e){return true;} };
-  const mk=()=>{ const S=newState(); initialize(S,{date:'2026-01-02',base:C(8),p0050:C(100),p685L:C(8),cash:C(1000000),holdings:[{key:'0050',shares:10000,avgCost:C(100)},{key:'core',shares:125000,avgCost:C(8)}]}); return S; };
+  // 範例：總資產 1,000,000＝核心 87,500 股@8（700,000）＋現金池 300,000
+  const mk=()=>{ const S=newState(); initialize(S,{date:'2026-01-02',base:C(8),p685L:C(8),cash:C(300000),holdings:[{key:'core',shares:87500,avgCost:C(8)}]}); return S; };
   const buyT=(S,k,price,shares)=>{ const amt=price*shares; return recordNormal(S,{id:uid(),date:'2026-01-03',slot:String(k),type:'buy',price,shares,fee:calcBuyFee(S.settings.fees,amt,shares),tax:0}); };
   const sellT=(S,k,price,shares)=>{ const amt=price*shares; return recordNormal(S,{id:uid(),date:'2026-01-10',slot:String(k),type:'sell',price,shares,fee:calcSellFee(S.settings.fees,amt,shares),tax:calcTax(S.settings.fees,amt)}); };
+  const liqAll=(Sx,id,date)=>{ const r=getRb(Sx,id); r.items.forEach(i=>{ if(i.remaining>0){ const a=i.refPrice*i.remaining; rbLiquidate(Sx,id,{id:uid(),date,key:i.key,price:i.refPrice,shares:i.remaining,fee:calcSellFee(Sx.settings.fees,a,i.remaining),tax:calcTax(Sx.settings.fees,a)}); } }); };
+  const allocAll=(Sx,id,date)=>{ const r=getRb(Sx,id); r.plan.items.forEach(i=>{ if(i.plannedShares>0){ const a=i.refPrice*i.plannedShares; rbAllocate(Sx,id,{id:uid(),date,key:i.key,price:i.refPrice,shares:i.plannedShares,fee:calcBuyFee(Sx.settings.fees,a,i.plannedShares)}); } }); };
   const log=[]; const L=s=>log.push(s); const M=c=>(c/100).toLocaleString('en-US',{maximumFractionDigits:2});
 
   // 門檻
-  const th=thresholds(C(8)); ok('門檻：買進 7.20/6.40/5.60/4.80/4.00',th.map(t=>t.buy).join()===[720,640,560,480,400].join());
-  ok('門檻：賣出 8.40/7.56/6.72/5.88/5.04（上一階買進×1.05）',th.map(t=>t.sell).join()===[840,756,672,588,504].join());
+  const th=thresholds(C(8)); ok('門檻：買進 7.20/6.40/5.60/4.80/4.00（-10%~-50%）',th.map(t=>t.buy).join()===[720,640,560,480,400].join());
+  ok('門檻：賣出 8.40/7.56/6.72/5.88/5.04（上一階買進×1.05，第一階以基準價）',th.map(t=>t.sell).join()===[840,756,672,588,504].join());
 
   let S=mk();
+  const s0=summarize(S);
+  ok('0 初始配置：核心 70%、現金池 30%，不含 0050',Math.abs(s0.pc.core-70)<1e-9&&Math.abs(s0.pc.cash-30)<1e-9&&!Object.values(S.positions).some(p=>p.key==='0050'),'核心 '+s0.pc.core.toFixed(2)+'% 現金 '+s0.pc.cash.toFixed(2)+'%');
+  ok('0b 初始曝險：正二總曝險 70%，現金池剩餘 100%',Math.abs(s0.exposure-70)<1e-9&&S.cycles[0].initCash===C(300000));
   // 1 五階未買進
-  let sg=buildSuggestions(S); ok('1 五階全未買進：每階 = 現金池 ÷ 5 = 200,000',sg.empty===5&&sg.perSlot===C(200000),'perSlot='+M(sg.perSlot));
-  L('【初始】現金 '+M(S.cash)+'，核心 125,000 股@8，0050 10,000 股@100，總資產 '+M(summarize(S).total));
+  let sg=buildSuggestions(S); ok('1 五階全未買進：每階 = 現金池 ÷ 5 = 60,000（總資產 6%）',sg.empty===5&&sg.perSlot===C(60000)&&Math.abs(sg.perSlot/s0.total-0.06)<1e-9,'perSlot='+M(sg.perSlot));
+  L('【初始】總資產 '+M(s0.total)+'：核心 87,500 股@8（70%），現金池 '+M(S.cash)+'（30%），每階 '+M(sg.perSlot)+'（6%）');
   // 2 第一階買進
   S.prices.p685L=C(7.2); sg=buildSuggestions(S);
   ok('2a 價格 7.20 僅觸發第一階',sg.buys.length===1&&sg.buys[0].k==='1');
   const b1=sg.buys[0]; const cash0=S.cash; const r1=buyT(S,1,C(7.2),b1.shares);
-  ok('2b 買進後現金 = 原現金 −(成交金額+手續費)（16 費用反映）',S.cash===cash0-r1.amount-r1.fee,'fee='+M(r1.fee));
+  ok('2b 買進後現金 = 原現金 −(成交金額+手續費)',S.cash===cash0-r1.amount-r1.fee,'fee='+M(r1.fee));
   ok('2c 本階花費不超過可投入金額',r1.amount+r1.fee<=b1.budget);
-  sg=buildSuggestions(S); ok('2d 第一階買進後：每階 = 現金 ÷ 4',sg.empty===4&&sg.perSlot===Math.floor(S.cash/4),'perSlot='+M(sg.perSlot));
-  L('第一階買進 '+b1.shares+' 股@7.20，費用 '+M(r1.fee)+'，現金 '+M(S.cash)+'，每階 '+M(sg.perSlot));
+  sg=buildSuggestions(S); ok('2d 第一階買進後：每階 = 目前現金池 ÷ 4（不沿用初始五等份）',sg.empty===4&&sg.perSlot===Math.floor(S.cash/4)&&sg.perSlot!==C(60000),'perSlot='+M(sg.perSlot));
+  const sm1=summarize(S);
+  ok('2h 五階已投入資金＝波段成本；正二總曝險＝核心＋波段；三項比例合計 100%',sm1.cSwing===r1.amount+r1.fee&&Math.abs(sm1.exposure-(sm1.pc.core+sm1.pc.swing))<1e-9&&Math.abs(sm1.pc.core+sm1.pc.swing+sm1.pc.cash-100)<1e-9);
+  L('第一階買進 '+b1.shares+' 股@7.20，費用 '+M(r1.fee)+'，現金 '+M(S.cash)+'，每階改為 '+M(sg.perSlot));
   // 第二階
   S.prices.p685L=C(6.4); sg=buildSuggestions(S); ok('2e 價格 6.40 僅第二階可買（第一階已持有）',sg.buys.length===1&&sg.buys[0].k==='2'&&sg.buys[0].budget===Math.floor(S.cash/4));
   const b2=sg.buys[0]; const r2=buyT(S,2,C(6.4),b2.shares);
   sg=buildSuggestions(S); ok('2f 第二階買進後：每階 = 現金 ÷ 3',sg.empty===3&&sg.perSlot===Math.floor(S.cash/3));
-  L('第二階買進 '+b2.shares+' 股@6.40，現金 '+M(S.cash)+'，每階 '+M(sg.perSlot));
-  // 同階不可重複買
+  L('第二階買進 '+b2.shares+' 股@6.40，現金 '+M(S.cash)+'，每階改為 '+M(sg.perSlot));
   ok('2g 同一階持有中不可再買進',throws(()=>buyT(S,1,C(7.2),100)));
   // 3 第一階賣出
   S.prices.p685L=C(8.4); sg=buildSuggestions(S); ok('3a 價格 8.40 觸發第一階賣出（基準×1.05），第二階(7.56)同時觸發',sg.sells.map(s=>s.k).join()==='1,2');
@@ -338,55 +382,63 @@ function runEngineTests(){
   sg=buildSuggestions(S); ok('3e 賣出後重新計算：每階 = 現金 ÷ 4',sg.empty===4&&sg.perSlot===Math.floor(S.cash/4));
   L('第一階 8.40 賣出，淨額回現金；已實現 '+M(s1.realized)+'，現金 '+M(S.cash)+'，每階 '+M(sg.perSlot));
   // 4 再次買進
-  S.prices.p685L=C(7.2); sg=buildSuggestions(S); const again=sg.buys.find(b=>b.k==='1'); ok('4 第一階賣出後可再次買進',!!again);
+  S.prices.p685L=C(7.2); sg=buildSuggestions(S); const again=sg.buys.find(b=>b.k==='1'); ok('4 第一階賣出後重新取得買進資格',!!again);
   buyT(S,1,C(7.2),again.shares);
-  // 8 核心分離
-  const core=getPos(S,1,'core'); ok('8 核心持倉不受波段交易影響（125,000 股、成本不變）',core.shares===125000&&core.cost===C(8)*125000);
+  // 核心分離
+  const core=getPos(S,1,'core'); ok('8 核心持倉不受波段交易影響（87,500 股、成本不變）',core.shares===87500&&core.cost===C(8)*87500);
   ok('8b 日常交易不得操作核心',throws(()=>recordNormal(S,{id:uid(),date:'2026-01-05',slot:'core',type:'sell',price:C(8),shares:1000,fee:0,tax:0})));
-  // 重複 ID
-  const dup=uid(); recordNormal(S,{id:dup,date:'2026-01-11',slot:'2',type:'sell',price:C(7.56),shares:1000,fee:20*100,tax:0}); 
+  ok('8c 日常交易不得操作 0050',throws(()=>recordNormal(S,{id:uid(),date:'2026-01-05',slot:'0050',type:'buy',price:C(100),shares:10,fee:0,tax:0})));
+  const dup=uid(); recordNormal(S,{id:dup,date:'2026-01-11',slot:'2',type:'sell',price:C(7.56),shares:1000,fee:20*100,tax:0});
   ok('14 重複交易 ID 被拒絕',throws(()=>recordNormal(S,{id:dup,date:'2026-01-11',slot:'2',type:'sell',price:C(7.56),shares:1000,fee:0,tax:0})));
-  // 現金不得為負
   ok('12-3 現金池不足時拒絕買進',throws(()=>buyT(S,5,C(4),99999999)));
 
-  // 5 五階全持有
+  // 5 五階全持有：現金池幾乎全部投入 → 幾乎 100% 暴露於 00685L
   let S5=mk(); S5.prices.p685L=C(4);
-  thresholds(C(8)).forEach(t=>{ const sg5=buildSuggestions(S5); const lv=sg5.levels.find(l=>l.k===String(t.k)); const budget=Math.floor(S5.cash/sg5.empty); const sh=estShares(S5.settings,t.buy,budget,'odd'); buyT(S5,t.k,t.buy,sh); });
+  thresholds(C(8)).forEach(t=>{ const sg5=buildSuggestions(S5); const budget=Math.floor(S5.cash/sg5.empty); const sh=estShares(S5.settings,t.buy,budget,'odd'); buyT(S5,t.k,t.buy,sh); });
   sg=buildSuggestions(S5); ok('5 五階全持有：現金非負、每階可投入 0、無可買進階',S5.cash>=0&&sg.empty===0&&sg.perSlot===0,'剩餘現金 '+M(S5.cash));
+  const sm5=summarize(S5); ok('5b 現金池全部投入後，正二總曝險 > 99.5%（幾乎 100% 暴露於 00685L）',sm5.exposure>99.5,'曝險 '+sm5.exposure.toFixed(3)+'%');
   S5.prices.p685L=C(5.04); sg=buildSuggestions(S5); ok('7a 五階全持有，價格 5.04 時僅第五階觸發賣出',sg.sells.map(s=>s.k).join()==='5');
   S5.prices.p685L=C(8.4); sg=buildSuggestions(S5); ok('7b 價格 8.40：五階同時觸發賣出',sg.sells.length===5);
   // 6 多階同時買進
   let S6=mk(); S6.prices.p685L=C(5.6); sg=buildSuggestions(S6);
-  ok('6 價格 5.60 同時觸發第 1~3 階買進，資金依序動態分配（200,000 → 剩餘÷4 → 剩餘÷3）',sg.buys.map(b=>b.k).join()==='1,2,3'&&sg.buys[0].budget===C(200000)&&sg.buys[1].budget===Math.floor(sg.buys[0].cashAfter/4)&&sg.buys[2].budget===Math.floor(sg.buys[1].cashAfter/3));
+  ok('6 價格 5.60 同時觸發第 1~3 階買進，資金依序動態分配（60,000 → 剩餘÷4 → 剩餘÷3）',sg.buys.map(b=>b.k).join()==='1,2,3'&&sg.buys[0].budget===C(60000)&&sg.buys[1].budget===Math.floor(sg.buys[0].cashAfter/4)&&sg.buys[2].budget===Math.floor(sg.buys[1].cashAfter/3));
   // 雙向
-  let SD=mk(); SD.prices.p685L=C(6); [4,5].forEach(k=>{}); buyT(SD,5,C(4.5),1000); SD.prices.p685L=C(6.5);
+  let SD=mk(); SD.prices.p685L=C(6); buyT(SD,5,C(4.5),1000); SD.prices.p685L=C(6.5);
   sg=buildSuggestions(SD); ok('同日雙向觸發偵測（第五階持有且價格同時低於第一階買進門檻）',sg.dual===true&&sg.buys.length>0&&sg.sells.length>0);
 
-  // 9~12 再平衡
-  const S9=S; S9.prices.p0050=C(120); S9.prices.p685L=C(11);
-  const sumBefore=summarize(S9);
-  const prev=rbPreview(S9,{p0050:C(120),p685L:C(11)});
-  ok('9a 清算預覽包含 0050、核心與所有持有階',prev.items.length===2+TIER_KEYS.filter(k=>getPos(S9,1,k).shares>0).length);
-  const rb=rbStart(S9,{p0050:C(120),p685L:C(11)},'2026-03-01');
+  // 最大資產回撤（資金調整不計入損益）
+  const SDD=mk(); const bt=Date.now();
+  recordCash(SDD,{id:uid(),date:'2026-01-03',amount:C(100000),note:'測試入金'});
+  [6,7,5].forEach((v,i)=>{ SDD.prices.p685L=C(v); SDD.priceHistory.push({id:uid(),date:'2026-01-0'+(i+4),ts:bt+1e6*(i+1),p685L:C(v)}); });
+  const ddv=cycleDrawdown(SDD,SDD.cycles[0]);
+  ok('16 最大資產回撤：1,000,000 → 737,500 ＝ 26.25%（入金 100,000 不影響）',Math.abs(ddv.maxDD-26.25)<0.001&&ddv.peak===C(1000000)&&ddv.trough===C(737500),'maxDD='+ddv.maxDD.toFixed(3)+'%');
+
+  // 9~12 再平衡（70/30 全部重新整理）
+  const S9=S; S9.prices.p685L=C(11);
+  const sumBefore=summarize(S9); const refs9={p685L:C(11)};
+  const prev=rbPreview(S9,refs9); const heldTiers=TIER_KEYS.filter(k=>getPos(S9,1,k).shares>0).length;
+  ok('9a 清算預覽包含核心與所有持有階，且沒有 0050',prev.items.length===1+heldTiers&&!prev.items.some(i=>i.key==='0050'));
+  ok('9a2 預覽數字：總資產、核心市值、波段市值、現金池、清算金額與總資產一致',prev.oldTotal===sumBefore.total&&prev.mvCore===sumBefore.mvCore&&prev.mvSwing===sumBefore.mvSwing&&prev.cash===S9.cash&&prev.liqGross===sumBefore.mvCore+sumBefore.mvSwing);
+  ok('9a3 預覽：核心新配置＝清算後資金 70%，現金池目標＝30%，新基準價與新門檻',prev.plan.coreTarget===Math.floor(prev.cashAfter*70/100)&&prev.plan.cashTarget===prev.cashAfter-prev.plan.coreTarget&&prev.newBase===C(11)&&prev.th[0].buy===C(9.9));
+  const rb=rbStart(S9,refs9,'2026-03-01');
   ok('9b 開始再平衡後舊週期狀態為「再平衡中」，一般交易暫停',S9.cycles[0].status==='rebalancing'&&throws(()=>recordNormal(S9,{id:uid(),date:'2026-03-01',slot:'3',type:'buy',price:C(5),shares:1000,fee:0,tax:0})));
+  ok('9b2 再平衡開始時尚未動到帳本（現金與持股不變）',S9.cash===prev.cash&&getPos(S9,1,'core').shares===87500);
   ok('10a 未清算完成不得建立新週期',throws(()=>rbFinalize(S9,rb.id,C(11),'2026-03-01')));
   ok('10b 未清算完成不得進入配置確認',throws(()=>rbConfirmAlloc(S9,rb.id)));
-  // 中斷恢復：序列化後重載
   const half=rb.items[0]; rbLiquidate(S9,rb.id,{id:uid(),date:'2026-03-01',key:half.key,price:half.refPrice,shares:half.remaining,fee:calcSellFee(S9.settings.fees,half.refPrice*half.remaining,half.remaining),tax:calcTax(S9.settings.fees,half.refPrice*half.remaining)});
   const resumed=JSON.parse(JSON.stringify(S9)); const rbR=pendingRb(resumed);
   ok('12 中斷後重載可恢復進度（清算中，已完成 1 項）',rbR&&rbR.phase==='liquidating'&&rbR.items.filter(i=>i.remaining===0).length===1&&rbR.liqTxIds.length===1);
   ok('12b 部分清算時，超賣被拒絕',throws(()=>rbLiquidate(resumed,rbR.id,{id:uid(),date:'2026-03-01',key:rbR.items[1].key,price:C(11),shares:rbR.items[1].remaining+1,fee:0,tax:0})));
-  S9.rebalances.forEach(()=>{});
   const rb2=getRb(S9,rb.id);
-  rb2.items.forEach(i=>{ if(i.remaining>0){ const a=i.refPrice*i.remaining; rbLiquidate(S9,rb2.id,{id:uid(),date:'2026-03-01',key:i.key,price:i.refPrice,shares:i.remaining,fee:calcSellFee(S9.settings.fees,a,i.remaining),tax:calcTax(S9.settings.fees,a)}); } });
+  liqAll(S9,rb2.id,'2026-03-01');
   ok('9c 所有持倉清算完成，進入配置階段，持股全為 0',rb2.phase==='allocating'&&Object.values(S9.positions).every(p=>p.shares===0&&p.cost===0));
   ok('9d 清算後現金 = 再平衡前總資產 − 交易成本',S9.cash===rb2.cashAfterLiq&&S9.cash<=sumBefore.total&&sumBefore.total-S9.cash===S9.transactions.filter(t=>t.phase==='liquidation').reduce((a,t)=>a+t.fee+t.tax,0),'清算後 '+M(S9.cash));
   ok('10c 配置階段尚不得建立新週期／重設基準價',throws(()=>rbFinalize(S9,rb2.id,C(11),'2026-03-01'))&&throws(()=>setBase(S9,C(11),'2026-03-01')));
   const plan=rb2.plan;
-  ok('11a 重新配置：0050、核心各為清算後現金 1/3',plan.items.every(i=>i.targetAmount===Math.floor(S9.cash/3))&&plan.items.length===2);
-  ok('11b 五階波段資金不重複扣除（現金池保留 ≥ 1/3）',plan.cashKeep>=Math.floor(S9.cash/3));
+  ok('11a 重新配置：只有 00685L 核心，目標＝清算後現金 70%',plan.items.length===1&&plan.items[0].key==='core'&&plan.coreTarget===Math.floor(S9.cash*70/100)&&plan.items[0].targetAmount===plan.coreTarget);
+  ok('11b 現金池保留 ≥ 清算後現金 30%（五階資金包含在現金池）',plan.cashTarget===S9.cash-plan.coreTarget&&plan.cashKeep>=plan.cashTarget);
   ok('11c 配置前不得確認',throws(()=>rbConfirmAlloc(S9,rb2.id)));
-  plan.items.forEach(i=>{ const a=i.refPrice*i.plannedShares; rbAllocate(S9,rb2.id,{id:uid(),date:'2026-03-02',key:i.key,price:i.refPrice,shares:i.plannedShares,fee:calcBuyFee(S9.settings.fees,a,i.plannedShares)}); });
+  allocAll(S9,rb2.id,'2026-03-02');
   rbConfirmAlloc(S9,rb2.id);
   rbFinalize(S9,rb2.id,C(11),'2026-03-02');
   const nc=activeCycle(S9), oc=S9.cycles[0];
@@ -395,17 +447,24 @@ function runEngineTests(){
   ok('11f 新週期五階全部重置為可買進',TIER_KEYS.every(k=>getPos(S9,nc.id,k).shares===0));
   ok('11g 舊週期交易紀錄完整保留',S9.transactions.filter(t=>t.cycleId===1).length>=6);
   const fin=summarize(S9); const tot=fin.total;
-  ok('11h 再平衡後三份比例接近 1/3',Math.abs(fin.pc.a-33.33)<1&&Math.abs(fin.pc.core-33.33)<1&&Math.abs(fin.pc.cash-33.33)<1,'0050 '+fin.pc.a.toFixed(2)+'% / 核心 '+fin.pc.core.toFixed(2)+'% / 現金 '+fin.pc.cash.toFixed(2)+'%');
-  ok('11i 新週期可再買進第一階（週期 2）',(()=>{ const s=JSON.parse(JSON.stringify(S9)); s.prices.p685L=C(9.9); const g=buildSuggestions(s); return g.buys.length===1&&g.buys[0].k==='1'&&g.cyc.id===2; })());
+  ok('11h 再平衡後核心約 70%、現金池約 30%',Math.abs(fin.pc.core-70)<1&&Math.abs(fin.pc.cash-30)<1&&fin.pc.swing===0,'核心 '+fin.pc.core.toFixed(2)+'% / 現金 '+fin.pc.cash.toFixed(2)+'%');
+  ok('11i 新週期可再買進第一階（每階＝新現金池 ÷ 5）',(()=>{ const s=JSON.parse(JSON.stringify(S9)); s.prices.p685L=C(9.9); const g=buildSuggestions(s); return g.buys.length===1&&g.buys[0].k==='1'&&g.cyc.id===2&&g.buys[0].budget===Math.floor(s.cash/5); })());
+  ok('11j 新週期初始現金池＝再平衡後現金，週期最大回撤可計算',nc.initCash===S9.cash&&[cycleDrawdown(S9,S9.cycles[0]),cycleDrawdown(S9,S9.cycles[1])].every(d=>isFinite(d.maxDD)&&d.maxDD>=0&&d.maxDD<100));
   // 取消
-  let SC=mk(); const rbc=rbStart(SC,{p0050:C(100),p685L:C(8)},'2026-02-01'); rbCancel(SC,rbc.id); ok('再平衡開始後尚無成交可取消，週期恢復進行中',activeCycle(SC)&&SC.rebalances[0].phase==='cancelled');
-  L('【再平衡】市場上漲 → 0050=120、00685L=11；完整清算後現金 '+M(rb2.cashAfterLiq)+'；新配置後總資產 '+M(tot)+'；新基準價 11.00');
-  L('新週期：現金 '+M(S9.cash)+'｜0050 '+M(fin.mv0050)+'｜核心 '+M(fin.mvCore)+'｜五階全部重置為可投入');
+  let SC=mk(); const rbc=rbStart(SC,{p685L:C(8)},'2026-02-01'); rbCancel(SC,rbc.id); ok('再平衡開始後尚無成交可取消，週期恢復進行中',activeCycle(SC)&&SC.rebalances[0].phase==='cancelled');
+  // 舊版 0050 殘留持倉：不再配置，但下次完整再平衡會一併清算
+  const SL=mk(); const lp=getPos(SL,1,'0050',true); lp.shares=1000; lp.cost=C(100)*1000; SL.prices.p0050=C(120);
+  ok('L1 舊版 0050 殘留持倉仍可估值並計入總資產',summarize(SL).mvLegacy===C(120)*1000&&summarize(SL).total===summarize(mk()).total+C(120)*1000);
+  ok('L2 舊版持倉缺 0050 參考價時拒絕再平衡',throws(()=>rbStart(SL,{p685L:C(8)},'2026-02-01')));
+  const rbL=rbStart(SL,{p685L:C(8),p0050:C(120)},'2026-02-01'); liqAll(SL,rbL.id,'2026-02-01'); allocAll(SL,rbL.id,'2026-02-02'); rbConfirmAlloc(SL,rbL.id); rbFinalize(SL,rbL.id,C(8),'2026-02-02');
+  ok('L3 再平衡後 0050 全部清算，新週期沒有 0050 部位，且核心約 70%',getPos(SL,1,'0050').shares===0&&!Object.values(SL.positions).some(p=>p.cycleId===2&&p.key==='0050')&&Math.abs(summarize(SL).pc.core-70)<1);
+  L('【再平衡】市場上漲 → 00685L=11；完整清算後現金 '+M(rb2.cashAfterLiq)+'；新配置後總資產 '+M(tot)+'；新基準價 11.00');
+  L('新週期：現金池 '+M(S9.cash)+'（'+fin.pc.cash.toFixed(1)+'%）｜核心 '+M(fin.mvCore)+'（'+fin.pc.core.toFixed(1)+'%）｜五階全部重置為可投入');
   // 金額精度
   ok('8 浮點精度：7.2×27,000 股 = 194,400.00 元（整數分計算）',C(7.2)*27000===19440000);
   return {results:R,log};
 }
-// ===== TESTS END =====
+// ===== TESTS END =====// ===== TESTS END =====
 </script>
 
 <script>
@@ -424,6 +483,7 @@ function upgradeDB(db,oldV,tx){
     tx.objectStore('Positions').createIndex('cycleId','cycleId');
   }
   // if(oldV<2){ 例：新增索引或欄位預設值 }  → 欄位層級的補值請寫在 DATA_MIGRATIONS
+  // 70/30 版（SCHEMA 2）沒有新增資料表或索引，物件倉庫結構不變，所以 DB_VERSION 維持 1；舊資料改由 DATA_MIGRATIONS[2] 升級。
 }
 function openDB(name,ver,upg){
   return new Promise((res,rej)=>{ const r=indexedDB.open(name||DB_NAME,ver||DB_VERSION);
@@ -431,7 +491,59 @@ function openDB(name,ver,upg){
     r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); r.onblocked=()=>rej(new Error('資料庫被其他分頁占用，請關閉其他分頁後重試')); });
 }
 // 資料層 migration：以 settings.schemaVersion 為準，逐版升級舊資料（匯入舊備份也會走這裡）
-const DATA_MIGRATIONS={ /* 2: raw=>{ raw.Cycles.forEach(c=>{c.newField=c.newField??0}); } */ };
+const DATA_MIGRATIONS={
+  // v2（70/30 正二現金版）：移除 0050 配置欄位；清掉 0 股的 0050 部位列；補「週期初始現金池」；進行中的再平衡改用 70/30 計畫。
+  // 若舊資料仍持有 0050，不會被刪除：保留為「舊版待清算」殘留持倉，下次完整再平衡時一併清算。可重複執行（冪等）。
+  2: raw=>{
+    const pos=raw.Positions||[], txs=raw.Transactions||[];
+    const legacy=pos.some(p=>p.key==='0050'&&p.shares>0);
+    raw._purgePos=pos.filter(p=>p.key==='0050'&&!(p.shares>0)).map(p=>p.id);
+    raw.Positions=pos.filter(p=>!(p.key==='0050'&&!(p.shares>0)));
+    const a=raw.Assets&&raw.Assets[0]; if(a){ delete a.h0050; if(a.prices&&!legacy) delete a.prices.p0050; }
+    (raw.Cycles||[]).forEach(c=>{ if(c.initCash!=null) return;
+      if(c.fromRebalance==null){
+        const ini=txs.filter(t=>t.cycleId===c.id&&t.phase==='init').sort((x,y)=>x.createdAt-y.createdAt);
+        const swing=ini.filter(t=>TIER_KEYS.includes(t.slot)).reduce((s,t)=>s+t.amount,0);
+        c.initCash=(ini.length?ini[0].cashAfter:c.startAssets)+swing;
+      } else {
+        const rb=(raw.Rebalances||[]).find(r=>r.id===c.fromRebalance), alloc=txs.filter(t=>t.rebalanceId===c.fromRebalance&&t.phase==='allocation');
+        c.initCash=((rb&&rb.cashAfterLiq!=null)?rb.cashAfterLiq:c.startAssets)-alloc.reduce((s,t)=>s+t.amount+t.fee,0);
+      } });
+    const set=(raw.Settings&&raw.Settings[0])||{}, base=mkSettings(), st={fees:{...base.fees,...(set.fees||{})},lotMode:set.lotMode||'odd'};
+    (raw.Rebalances||[]).forEach(rb=>{
+      if((rb.phase!=='allocating'&&rb.phase!=='awaiting_cycle')||!rb.plan) return;
+      if(rb.phase==='allocating'&&!(rb.allocTxIds&&rb.allocTxIds.length)) rb.plan=computePlan({settings:st},rb.cashAfterLiq,rb.refs);
+      else if(rb.plan.coreTarget==null){ const ci=rb.plan.items.find(i=>i.key==='core'); rb.plan.coreTarget=ci?ci.targetAmount:(rb.plan.third||0); rb.plan.cashTarget=rb.plan.total-rb.plan.coreTarget; }
+    });
+  }
+};
+// 遷移自我測試（純計算，不碰真實資料庫）
+function migrationTests(){
+  const R=[]; const ok=(n,c,d)=>R.push({name:n,pass:!!c,detail:d||''}); const C=x=>Math.round(x*100);
+  const S=newState(); initialize(S,{date:'2026-01-02',base:C(8),p685L:C(8),cash:C(300000),holdings:[{key:'core',shares:87500,avgCost:C(8)}]});
+  const ob=exportObj(S); const raw=clone(ob.stores);
+  raw.Settings[0].schemaVersion=1; raw.Assets[0].h0050=5000000; raw.Assets[0].prices.p0050=10000;
+  raw.Positions.push({id:'1:0050',cycleId:1,key:'0050',symbol:'0050',shares:0,cost:0}); delete raw.Cycles[0].initCash;
+  const m=migrateRaw(clone(raw));
+  ok('M1 舊版備份升級：Assets 不再含 0050 欄位與 0050 價格',!('h0050' in m.Assets[0])&&m.Assets[0].prices.p0050===undefined);
+  ok('M2 升級後 0 股的 0050 部位列被清除，並登記待刪除',!m.Positions.some(p=>p.key==='0050')&&m._purgePos.includes('1:0050'));
+  ok('M3 補上週期初始現金池（300,000）',m.Cycles[0].initCash===C(300000)&&m.Settings[0].schemaVersion===SCHEMA);
+  const s2=stateFromStores(clone(raw));
+  ok('M4 升級後資料可載入，現金、持倉、交易筆數不變',s2.cash===S.cash&&s2.transactions.length===S.transactions.length&&s2.positions['1:core'].shares===87500&&!s2.positions['1:0050']);
+  ok('M5 升級可重複執行（冪等）',JSON.stringify(migrateRaw(clone(m)))===JSON.stringify(m)||JSON.stringify(Object.assign({},migrateRaw(clone(m)),{_purgePos:0}))===JSON.stringify(Object.assign({},m,{_purgePos:0})));
+  ok('M6 舊版（v1）備份仍可通過驗證',validateBackup({...clone(ob),schemaVersion:1})===null&&!!validateBackup({...clone(ob),schemaVersion:SCHEMA+1}));
+  const raw2=clone(raw); raw2.Positions=raw2.Positions.filter(p=>p.key!=='0050'); raw2.Positions.push({id:'1:0050',cycleId:1,key:'0050',symbol:'0050',shares:1000,cost:10000000});
+  const m2=migrateRaw(clone(raw2));
+  ok('M7 仍持有 0050 的舊資料不會被刪除（保留為待清算殘留）',m2.Positions.some(p=>p.key==='0050'&&p.shares===1000)&&m2.Assets[0].prices.p0050===10000&&m2._purgePos.length===0);
+  // 進行中的再平衡（舊 1/3 計畫）→ 改為 70/30
+  const S3=newState(); initialize(S3,{date:'2026-01-02',base:C(8),p685L:C(8),cash:C(300000),holdings:[{key:'core',shares:87500,avgCost:C(8)}]});
+  const rb=rbStart(S3,{p685L:C(8)},'2026-02-01'); rb.items.forEach(i=>{ const a=i.refPrice*i.remaining; rbLiquidate(S3,rb.id,{id:uid(),date:'2026-02-01',key:i.key,price:i.refPrice,shares:i.remaining,fee:calcSellFee(S3.settings.fees,a,i.remaining),tax:calcTax(S3.settings.fees,a)}); });
+  const o3=clone(exportObj(S3).stores); o3.Settings[0].schemaVersion=1;
+  const r3=o3.Rebalances[0]; r3.plan={total:r3.cashAfterLiq,third:Math.floor(r3.cashAfterLiq/3),items:[{key:'0050',refPrice:10000,targetAmount:1,plannedShares:1,estCost:1,filled:0,txIds:[]},{key:'core',refPrice:800,targetAmount:1,plannedShares:1,estCost:1,filled:0,txIds:[]}],cashKeep:0};
+  const m3=migrateRaw(clone(o3)); const p3=m3.Rebalances[0].plan;
+  ok('M8 尚未配置的再平衡：升級後改為只配置核心 70%',p3.items.length===1&&p3.items[0].key==='core'&&p3.coreTarget===Math.floor(r3.cashAfterLiq*70/100));
+  return R;
+}
 function migrateRaw(raw){
   let v=(raw.Settings&&raw.Settings[0]&&raw.Settings[0].schemaVersion)||1;
   while(v<SCHEMA){ v++; if(DATA_MIGRATIONS[v]) DATA_MIGRATIONS[v](raw); }
@@ -447,6 +559,7 @@ function stateFromStores(raw){
   s.transactions=(raw.Transactions||[]).sort((x,y)=>x.createdAt-y.createdAt);
   s.rebalances=(raw.Rebalances||[]).sort((x,y)=>x.id-y.id);
   s.priceHistory=(raw.PriceHistory||[]).sort((x,y)=>x.ts-y.ts);
+  s._purgePos=raw._purgePos||[];
   return s;
 }
 async function loadState(){
@@ -454,11 +567,11 @@ async function loadState(){
     STORE_NAMES.forEach(n=>{ const q=tx.objectStore(n).getAll(); q.onsuccess=()=>raw[n]=q.result; });
     tx.oncomplete=()=>res(stateFromStores(raw)); tx.onerror=()=>rej(tx.error); });
 }
-const assetsRec=d=>{ const m=summarize(d); return {id:'main',cash:d.cash,prices:d.prices,h0050:m.mv0050,hCore:m.mvCore,hSwing:m.mvSwing,totalAssets:m.total,updatedAt:Date.now()}; };
+const assetsRec=d=>{ const m=summarize(d); return {id:'main',cash:d.cash,prices:d.prices,hCore:m.mvCore,hSwing:m.mvSwing,totalAssets:m.total,updatedAt:Date.now()}; };
 // 單一 IndexedDB transaction：全部成功或全部失敗
 function persist(d){
   return new Promise((res,rej)=>{ const tx=DB.transaction(STORE_NAMES,'readwrite'); const st=n=>tx.objectStore(n);
-    st('Settings').put({...d.settings,id:'main'}); st('Assets').put(assetsRec(d));
+    st('Settings').put({...d.settings,id:'main'}); st('Assets').put(assetsRec(d)); (d._purgePos||[]).forEach(id=>st('Positions').delete(id));
     d.cycles.forEach(c=>st('Cycles').put(c)); Object.values(d.positions).forEach(p=>st('Positions').put(p));
     d.rebalances.forEach(r=>st('Rebalances').put(r)); d._newTx.forEach(t=>st('Transactions').put(t)); d._newPH.forEach(p=>st('PriceHistory').put(p));
     tx.oncomplete=()=>res(); tx.onerror=()=>rej(tx.error); tx.onabort=()=>rej(tx.error||new Error('資料庫交易已中止，未寫入任何變更')); });
@@ -467,7 +580,7 @@ function persist(d){
 async function act(fn){
   if(busy) return false; busy=true;
   const d=clone({...S,_newTx:[],_newPH:[]});
-  try{ const out=fn(d); await persist(d); d._newTx=[]; d._newPH=[]; S=d; busy=false; render(); return out===undefined?true:out; }
+  try{ const out=fn(d); await persist(d); d._newTx=[]; d._newPH=[]; d._purgePos=[]; S=d; busy=false; render(); return out===undefined?true:out; }
   catch(e){ busy=false; console.error(e); toast(e.message||String(e),true); return false; }
 }
 function exportObj(d){ return {app:'333StrategyDB',schemaVersion:SCHEMA,exportedAt:new Date().toISOString(),stores:{Settings:[{...d.settings,id:'main'}],Assets:[assetsRec(d)],Cycles:d.cycles,Positions:Object.values(d.positions),Transactions:d.transactions,Rebalances:d.rebalances,PriceHistory:d.priceHistory}}; }
@@ -523,59 +636,61 @@ function render(){
 function setupHtml(){
   const t=todayStr();
   let tiers=''; TIER_KEYS.forEach(k=>tiers+='<div class="grid2"><label>第'+ZH[k]+'階股數<input id="su_t'+k+'" type="number" min="0" step="1" value="0" oninput="setupPreview()"></label><label>平均成本（元）<input id="su_c'+k+'" type="number" step="0.01" placeholder="留空＝階門檻" oninput="setupPreview()"></label></div>');
-  return '<div class="card"><h3>首次設定</h3><p class="note">所有資料只存在本機瀏覽器（IndexedDB）。可從零開始，或直接輸入現有持倉與成本。</p>'+
+  return '<div class="card"><h3>首次設定（70/30 正二現金版）</h3><p class="note">所有資料只存在本機瀏覽器（IndexedDB）。配置：00685L 核心 70%、現金池 30%；五階起始各分配現金池 1/5（約總資產 6%），之後每階依「目前現金池 ÷ 尚未持有階數」動態計算。可從零開始，或直接輸入現有持倉與成本。</p>'+
   '<label>設定日期<input id="su_date" type="date" value="'+t+'"></label>'+
-  '<div class="grid2"><label>0050 目前價格<input id="su_p0050" type="number" step="0.01" inputmode="decimal" oninput="setupPreview()"></label><label>00685L 目前價格<input id="su_p685" type="number" step="0.01" inputmode="decimal" oninput="setupPreview()"></label></div>'+
-  '<label>00685L 策略基準價<input id="su_base" type="number" step="0.01" inputmode="decimal" oninput="setupPreview()"></label>'+
-  '<h3>策略總資產（選填，用於 333 試算）</h3><label>總資產（元）<input id="su_total" type="number" step="1" inputmode="numeric"></label>'+
-  '<button class="btn s" onclick="setupAuto()">依總資產自動試算 333 持倉</button><p class="note">試算會依價格填入 0050 與核心股數、現金池（各約 1/3），之後你仍可自行修改。</p>'+
-  '<h3>現有持倉</h3><div class="grid2"><label>0050 股數<input id="su_s0050" type="number" min="0" step="1" value="0" oninput="setupPreview()"></label><label>平均成本（元）<input id="su_c0050" type="number" step="0.01" placeholder="留空＝現價" oninput="setupPreview()"></label></div>'+
-  '<div class="grid2"><label>00685L 核心股數<input id="su_score" type="number" min="0" step="1" value="0" oninput="setupPreview()"></label><label>平均成本（元）<input id="su_ccore" type="number" step="0.01" placeholder="留空＝基準價" oninput="setupPreview()"></label></div>'+
+  '<div class="grid2"><label>00685L 目前價格<input id="su_p685" type="number" step="0.01" inputmode="decimal" oninput="setupPreview()"></label><label>00685L 策略基準價<input id="su_base" type="number" step="0.01" inputmode="decimal" oninput="setupPreview()"></label></div>'+
+  '<h3>策略總資產（選填，用於 70/30 試算）</h3><label>總資產（元）<input id="su_total" type="number" step="1" inputmode="numeric"></label>'+
+  '<button class="btn s" onclick="setupAuto()">依總資產自動試算 70/30 持倉</button><p class="note">試算會依現價填入 70% 的 00685L 核心股數，其餘約 30% 為現金池，之後你仍可自行修改。</p>'+
+  '<h3>現有持倉</h3><div class="grid2"><label>00685L 核心股數<input id="su_score" type="number" min="0" step="1" value="0" oninput="setupPreview()"></label><label>平均成本（元）<input id="su_ccore" type="number" step="0.01" placeholder="留空＝基準價" oninput="setupPreview()"></label></div>'+
   '<details><summary>00685L 波段持倉（已持有的階）</summary>'+tiers+'<p class="note">核心與波段分開計算成本與賣出條件，請勿混填。</p></details>'+
   '<label>現金池（元）<input id="su_cash" type="number" min="0" step="1" value="0" oninput="setupPreview()"></label>'+
-  '<div id="su_prev" class="card" style="margin-top:10px"></div><button class="btn" onclick="setupGo()">完成設定並開始</button></div>';
+  '<div id="su_prev" class="card" style="margin-top:10px"></div>'+riskWarnBox()+'<button class="btn" onclick="setupGo()">完成設定並開始</button></div>';
 }
 function setupRead(){
   const g=id=>$(id)?parseFloat($(id).value):NaN, c=id=>{const v=g(id);return isNaN(v)?NaN:Math.round(v*100);};
-  const p0050=c('su_p0050'),p685=c('su_p685'),base=c('su_base'); const H=[];
+  const p685=c('su_p685'),base=c('su_base'); const H=[];
   const add=(key,shId,costId,def)=>{ const sh=parseInt($(shId).value)||0; if(sh>0){ let ac=c(costId); if(isNaN(ac)) ac=def; H.push({key,shares:sh,avgCost:ac}); } };
   const th=base>0?thresholds(base):null;
-  add('0050','su_s0050','su_c0050',p0050); add('core','su_score','su_ccore',base);
+  add('core','su_score','su_ccore',base);
   TIER_KEYS.forEach(k=>add(k,'su_t'+k,'su_c'+k,th?th[+k-1].buy:NaN));
-  return {date:$('su_date').value||todayStr(),p0050,p685L:p685,base,cash:Math.round((parseFloat($('su_cash').value)||0)*100),holdings:H};
+  return {date:$('su_date').value||todayStr(),p685L:p685,base,cash:Math.round((parseFloat($('su_cash').value)||0)*100),holdings:H};
 }
 function setupPreview(){
-  const el=$('su_prev'); if(!el) return; const f=setupRead(); const ok=f.p0050>0&&f.p685L>0;
-  const mv=f.holdings.reduce((a,h)=>a+h.shares*(h.key==='0050'?f.p0050:f.p685L),0)||0; const m0=(f.holdings.find(h=>h.key==='0050')||{shares:0}).shares*(f.p0050||0), mc=(f.holdings.find(h=>h.key==='core')||{shares:0}).shares*(f.p685L||0);
-  const ms=mv-m0-mc, tot=mv+f.cash, pc=x=>tot>0?(x/tot*100).toFixed(1)+'%':'-';
-  el.innerHTML=ok?kv('0050 市值',fmtM(m0)+'（'+pc(m0)+'）')+kv('00685L 核心市值',fmtM(mc)+'（'+pc(mc)+'）')+kv('波段持倉市值',fmtM(ms)+'（'+pc(ms)+'）')+kv('現金池',fmtM(f.cash)+'（'+pc(f.cash)+'）')+kv('總資產',fmtM(tot))+(tot>0?kv('與目標配置差異（0050／核心／現金）',(m0/tot*100-33.33).toFixed(1)+'% ／ '+(mc/tot*100-33.33).toFixed(1)+'% ／ '+(f.cash/tot*100-33.33).toFixed(1)+'%'):''):'<span class="note">輸入兩檔價格後顯示試算</span>';
+  const el=$('su_prev'); if(!el) return; const f=setupRead(); const ok=f.p685L>0;
+  const mc=f.holdings.filter(h=>h.key==='core').reduce((a,h)=>a+h.shares*f.p685L,0), ms=f.holdings.filter(h=>h.key!=='core').reduce((a,h)=>a+h.shares*f.p685L,0);
+  const tot=mc+ms+f.cash, pc=x=>tot>0?(x/tot*100).toFixed(1)+'%':'-';
+  el.innerHTML=ok?kv('00685L 核心市值',fmtM(mc)+'（'+pc(mc)+'）')+kv('波段持倉市值',fmtM(ms)+'（'+pc(ms)+'）')+kv('現金池',fmtM(f.cash)+'（'+pc(f.cash)+'）')+kv('總資產',fmtM(tot))+(tot>0?kv('與目標配置差異（核心 70%／波段＋現金 30%）',((mc/tot*100)-CORE_PCT).toFixed(1)+'% ／ '+(((ms+f.cash)/tot*100)-CASH_PCT).toFixed(1)+'%')+kv('起始每階可投入（現金池 ÷ 5）',fmtM(Math.floor(f.cash/5))):''):'<span class="note">輸入 00685L 價格後顯示試算</span>';
 }
 function setupAuto(){
   const f=setupRead(); const total=Math.round((parseFloat($('su_total').value)||0)*100);
-  if(!(total>0&&f.p0050>0&&f.p685L>0)) return toast('請先輸入總資產與兩檔價格',true);
-  const third=Math.floor(total/3), s0=Math.floor(third/f.p0050), sc=Math.floor(third/f.p685L);
-  $('su_s0050').value=s0; $('su_score').value=sc; $('su_c0050').value=''; $('su_ccore').value='';
-  $('su_cash').value=((total-s0*f.p0050-sc*f.p685L)/100).toFixed(2); setupPreview();
+  if(!(total>0&&f.p685L>0)) return toast('請先輸入總資產與 00685L 價格',true);
+  const coreAmt=Math.floor(total*CORE_PCT/100), sc=Math.floor(coreAmt/f.p685L);
+  $('su_score').value=sc; $('su_ccore').value='';
+  $('su_cash').value=((total-sc*f.p685L)/100).toFixed(2); setupPreview();
 }
 async function setupGo(){
-  const f=setupRead(); if(!(f.p0050>0&&f.p685L>0&&f.base>0)) return toast('請填寫兩檔價格與基準價',true);
+  const f=setupRead(); if(!(f.p685L>0&&f.base>0)) return toast('請填寫 00685L 價格與基準價',true);
   if(f.holdings.some(h=>!(h.avgCost>0))) return toast('持倉成本無效，請填寫平均成本',true);
   if(await act(d=>initialize(d,f))) toast('設定完成');
 }
 
 // ============ 總覽 ============
+const RISK_WARN='⚠ 風險提醒：現金池全部投入（五階全數買進）後，整體資產可能幾乎 100% 暴露於 00685L（槓桿型正二 ETF）的波動；下跌時整體資產回撤會明顯放大。';
+const riskWarnBox=()=>'<div class="warnbox">'+RISK_WARN+'</div>';
 function renderHome(){
   const sm=summarize(S), rb=pendingRb(S); let h='';
   if(rb) h+='<div class="warnbox"><b>再平衡進行中</b>（'+rbPhaseLabel(rb.phase)+'），一般交易已暫停。<br><button class="btn" onclick="go(\'rb\')">前往再平衡</button></div>';
-  h+='<div class="card"><h3>最新價格 <span class="badge">收盤／最新成交</span></h3><div class="grid2"><label>0050<input id="in0050" type="number" step="0.01" inputmode="decimal" value="'+fmtP(S.prices.p0050)+'"></label><label>00685L<input id="in685" type="number" step="0.01" inputmode="decimal" value="'+fmtP(S.prices.p685L)+'"></label></div><button class="btn" onclick="savePrices()">更新價格</button><span class="note">最後更新：'+esc(S.prices.date||'-')+'</span></div>';
+  const legacy=sm.legacyShares>0;
+  h+='<div class="card"><h3>最新價格 <span class="badge">收盤／最新成交</span></h3><div class="'+(legacy?'grid2':'')+'"><label>00685L<input id="in685" type="number" step="0.01" inputmode="decimal" value="'+fmtP(S.prices.p685L)+'"></label>'+(legacy?'<label>舊版 0050（殘留持倉估值用）<input id="in0050" type="number" step="0.01" inputmode="decimal" value="'+fmtP(S.prices.p0050||0)+'"></label>':'')+'</div><button class="btn" onclick="savePrices()">更新價格</button><span class="note">最後更新：'+esc(S.prices.date||'-')+'</span></div>';
   if(!rb) h+=suggestCard();
-  h+=summaryCard(sm);
-  h+='<div class="card"><h3>快速操作</h3><div class="row-end"><button class="btn" onclick="quickTrade(\'buy\')">記錄實際買進</button><button class="btn" onclick="quickTrade(\'sell\')">記錄實際賣出</button><button class="btn s" onclick="go(\'rb\')">執行再平衡</button><button class="btn s" onclick="go(\'tx\')">查看交易紀錄</button></div></div>';
+  h+=summaryCard(sm); h+=riskCard(sm);
+  h+='<div class="card"><h3>快速操作</h3><div class="row-end"><button class="btn" onclick="quickTrade(\'buy\')">記錄實際買進</button><button class="btn" onclick="quickTrade(\'sell\')">記錄實際賣出</button><button class="btn d" onclick="rbOpenStart()">執行再平衡</button><button class="btn s" onclick="go(\'tx\')">查看交易紀錄</button></div></div>';
   return h;
 }
 async function savePrices(){
-  const a=numC('in0050'),b=numC('in685'); if(!(a>0&&b>0)) return toast('請輸入有效價格',true);
-  await act(d=>{ d.prices={p0050:a,p685L:b,date:todayStr()}; const ph={id:uid(),date:todayStr(),ts:Date.now(),p0050:a,p685L:b}; d.priceHistory.push(ph); d._newPH.push(ph); }) && toast('價格已更新');
+  const b=numC('in685'); const has0=!!$('in0050'), a=has0?numC('in0050'):0;
+  if(!(b>0)||(has0&&!(a>0))) return toast('請輸入有效價格',true);
+  await act(d=>{ d.prices={p685L:b,date:todayStr()}; if(a>0) d.prices.p0050=a; const ph={id:uid(),date:todayStr(),ts:Date.now(),p685L:b}; if(a>0) ph.p0050=a; d.priceHistory.push(ph); d._newPH.push(ph); }) && toast('價格已更新');
 }
 function suggestCard(){
   const g=buildSuggestions(S); if(!g) return '<div class="card">請先輸入 00685L 價格以產生建議。</div>';
@@ -597,12 +712,26 @@ function suggestCard(){
 }
 function summaryCard(m){
   const cyc=currentCycle(S);
-  const bar='<div class="bar"><i style="width:'+m.pc.a+'%;background:#4f7cff"></i><i style="width:'+m.pc.core+'%;background:#8e5cf0"></i><i style="width:'+m.pc.swing+'%;background:#e08a00"></i><i style="width:'+m.pc.cash+'%;background:#2e9e5b"></i></div>';
-  const row=(n,v,c,t)=>kv(n,v+'（'+c.toFixed(1)+'%'+(t!=null?'，目標 33.3%，差 '+(c-33.333).toFixed(1)+'%':'')+'）');
+  const bar='<div class="bar"><i style="width:'+m.pc.legacy+'%;background:#4f7cff"></i><i style="width:'+m.pc.core+'%;background:#8e5cf0"></i><i style="width:'+m.pc.swing+'%;background:#e08a00"></i><i style="width:'+m.pc.cash+'%;background:#2e9e5b"></i></div>';
+  const row=(n,v,c,tg)=>kv(n,v+'（'+c.toFixed(1)+'%'+(tg!=null?'，目標 '+tg+'%，差 '+(c-tg>=0?'+':'')+(c-tg).toFixed(1)+'%':'')+'）');
   return '<div class="card"><h3>資產總覽</h3>'+kv('目前總資產','<span style="font-size:18px">'+fmtM(m.total)+'</span>')+bar+
-  row('<i style="color:#4f7cff">■</i> 0050 市值',fmtM(m.mv0050),m.pc.a,1)+row('<i style="color:#8e5cf0">■</i> 00685L 核心市值',fmtM(m.mvCore),m.pc.core,1)+row('<i style="color:#e08a00">■</i> 00685L 波段市值',fmtM(m.mvSwing),m.pc.swing)+row('<i style="color:#2e9e5b">■</i> 現金池',fmtM(m.cash),m.pc.cash,1)+
+  (m.legacyShares>0?'<div class="warnbox">偵測到舊版 0050 殘留持倉（'+fmtN(m.legacyShares)+' 股，市值 '+fmtM(m.mvLegacy)+'）。新策略不再持有 0050，下次「執行再平衡」會一併清算。</div>':'')+
+  row('<i style="color:#8e5cf0">■</i> 00685L 核心市值',fmtM(m.mvCore),m.pc.core,CORE_PCT)+row('<i style="color:#e08a00">■</i> 00685L 波段市值',fmtM(m.mvSwing),m.pc.swing)+row('<i style="color:#2e9e5b">■</i> 現金池',fmtM(m.cash),m.pc.cash)+
+  kv('波段＋現金池（目標 '+CASH_PCT+'%）',(m.pc.swing+m.pc.cash).toFixed(1)+'%')+
   '<hr style="border:0;border-top:1px solid var(--bd)">'+kv('已實現損益（累計）',sg(m.realizedAll),cls(m.realizedAll))+kv('已實現損益（本週期）',sg(m.realizedCycle),cls(m.realizedCycle))+kv('未實現損益',sg(m.unrAll),cls(m.unrAll))+
   kv('策略週期／基準價','第 '+cyc.id+' 週期／'+fmtP(cyc.basePrice))+'</div>';
+}
+function riskCard(m){
+  const cyc=currentCycle(S), dd=cyc?cycleDrawdown(S,cyc):null;
+  const held=cyc?TIER_KEYS.filter(k=>getPos(S,cyc.id,k).shares>0).length:0;
+  const pool=cyc&&cyc.initCash>0?cyc.initCash:null, left=pool?m.cash/pool*100:null, inv=pool?m.cSwing/pool*100:null;
+  return '<div class="card"><h3>曝險與風險</h3>'+
+  kv('核心持倉比例',m.pc.core.toFixed(1)+'%')+kv('波段持倉比例',m.pc.swing.toFixed(1)+'%')+kv('現金比例',m.pc.cash.toFixed(1)+'%')+
+  kv('正二總曝險（核心＋波段）',m.exposure.toFixed(1)+'%')+
+  kv('現金池剩餘比例',left!=null?left.toFixed(1)+'%（相對週期初始現金池 '+fmtM(pool)+'）':'-')+
+  kv('五階已投入資金（成本）',fmtM(m.cSwing)+'／已持有 '+held+' 階'+(inv!=null?'（初始現金池的 '+inv.toFixed(1)+'%）':''))+
+  kv('本週期最大資產回撤',dd&&dd.points>1?'-'+dd.maxDD.toFixed(2)+'%':'尚無資料')+
+  riskWarnBox()+'</div>';
 }
 
 // ============ 交易表單 ============
@@ -654,6 +783,7 @@ function renderTiers(){
   '<div class="fm">每階可投入 = '+fmtM(S.cash)+' ÷ '+(g.empty||0)+'</div>'+
   '<label style="margin-top:8px">新基準價（修改前會顯示新舊門檻差異）<input id="nb" type="number" step="0.01" value="'+fmtP(cyc.basePrice)+'"></label><button class="btn s" onclick="previewBase()">檢視並修改基準價</button>'+
   '<label style="margin-top:8px">股數模式<select id="lotq" onchange="setLot(this.value)"><option value="odd"'+(st.lotMode==='odd'?' selected':'')+'>零股（可買任意股數）</option><option value="whole"'+(st.lotMode==='whole'?' selected':'')+'>整股（1,000 股為單位）</option></select></label></div>';
+  h+=riskWarnBox();
   h+='<div class="card"><h3>00685L 核心持倉（獨立計算）</h3>'+kv('股數',fmtN(getPos(S,cyc.id,'core').shares))+kv('成本',fmtM(getPos(S,cyc.id,'core').cost))+kv('市值',fmtM(m.mvCore))+kv('未實現損益',sg(m.unrCore),cls(m.unrCore))+'</div>';
   g.levels.forEach(l=>{
     const k=l.k, pos=l.pos, realized=S.transactions.filter(t=>t.slot===k).reduce((a,t)=>a+t.realized,0);
@@ -688,20 +818,25 @@ function renderRb(){
   h+=rbHistoryHtml();
   return h;
 }
+function rbPreviewHtml(pv,title,showItems){
+  const p=pv.plan, c=p.items[0]; let h='<div class="card" style="margin:8px 0"><h3>'+title+'</h3>'+
+  kv('目前總資產',fmtM(pv.oldTotal))+kv('目前核心持倉市值',fmtM(pv.mvCore))+kv('目前波段持倉市值',fmtM(pv.mvSwing))+(pv.mvLegacy>0?kv('舊版 0050 殘留持倉市值',fmtM(pv.mvLegacy)):'')+kv('目前現金池',fmtM(pv.cash));
+  if(showItems) pv.items.forEach(i=>h+='<div class="kv"><span>'+slotLabel(i.key)+'<br><small>'+fmtN(i.shares)+' 股 @ '+fmtP(i.price)+'</small></span><b>'+fmtM(i.gross)+'<br><small>費稅 '+fmtM(i.fee+i.tax)+'・損益 <span class="'+cls(i.pnl)+'">'+sg(i.pnl)+'</span></small></b></div>');
+  h+=kv('清算預估金額（全部持倉，未扣費稅）',fmtM(pv.liqGross))+kv('清算預估費用＋稅',fmtM(pv.liqCost))+kv('清算後可用資金（合併現金、已扣預估費稅）',fmtM(pv.cashAfter))+
+  kv('重新配置後 70% 核心持倉金額',fmtM(p.coreTarget)+'／約 '+fmtN(c.plannedShares)+' 股（預估成本含費 '+fmtM(c.estCost)+'）')+
+  kv('重新配置後 30% 現金池',fmtM(p.cashKeep)+'（目標 '+fmtM(p.cashTarget)+'）')+
+  kv('新 00685L 基準價（預設現價，可再確認）',fmtP(pv.newBase))+
+  pv.th.map(t=>kv('新第'+ZH[t.k]+'階 買進 ／ 賣出門檻',fmtP(t.buy)+' ／ '+fmtP(t.sell))).join('')+
+  '<div class="note">預覽僅供試算；實際成交後才會更新帳本。五階波段資金已包含在現金池，不會重複扣除；整股／零股取整與手續費會讓比例略有差異。</div></div>';
+  return h;
+}
 function rbConsoleHtml(){
   const m=summarize(S), cyc=activeCycle(S), R=S.settings.reminder, rs=reminderStatus(S,todayStr());
-  let h='<div class="card"><h3>再平衡控制台</h3><p class="note">每次再平衡＝結束舊週期、清算全部持倉（0050、核心、所有波段）、依 333 重新配置、建立新週期與新基準價。</p>'+
-  kv('目前資產配置','0050 '+m.pc.a.toFixed(1)+'%／核心 '+m.pc.core.toFixed(1)+'%／波段 '+m.pc.swing.toFixed(1)+'%／現金 '+m.pc.cash.toFixed(1)+'%')+
+  let h='<div class="card"><h3>再平衡控制台（全部重新整理）</h3><p class="note">每次完整再平衡：清算全部 00685L 核心與五階波段持倉 → 合併現金並扣除交易成本 → 70% 重新配置為 00685L 核心、30% 保留為現金池 → 以新週期建立時的 00685L 市價作為新基準價、五階全部重置 → 建立新策略週期。必須等所有清算及新配置交易都成交，才會結束舊週期並啟動新週期。</p>'+
+  kv('目前資產配置','核心 '+m.pc.core.toFixed(1)+'%／波段 '+m.pc.swing.toFixed(1)+'%／現金 '+m.pc.cash.toFixed(1)+'%'+(m.legacyShares>0?'／舊版 0050 '+m.pc.legacy.toFixed(1)+'%':''))+
   '<button class="btn d" onclick="rbOpenStart()">執行再平衡</button></div>';
-  const refs={p0050:S.prices.p0050,p685L:S.prices.p685L};
-  if(refs.p0050>0&&refs.p685L>0&&cyc){ const pv=rbPreview(S,refs);
-    h+='<div class="card"><h3>預估清算表（以最新價格，僅供預覽）</h3>';
-    pv.items.forEach(i=>h+='<div class="kv"><span>'+slotLabel(i.key)+'<br><small>'+fmtN(i.shares)+' 股 @ '+fmtP(i.price)+'</small></span><b>'+fmtM(i.gross)+'<br><small>費稅 '+fmtM(i.fee+i.tax)+'・損益 <span class="'+cls(i.pnl)+'">'+sg(i.pnl)+'</span></small></b></div>');
-    h+=kv('預計清算後現金',fmtM(pv.cashAfter))+'</div>';
-    h+='<div class="card"><h3>新週期配置預覽</h3>'+kv('舊週期資產總額',fmtM(pv.oldTotal))+kv('舊週期已實現損益（含預估清算）',sg(pv.realizedCycle+pv.estPnl),cls(pv.realizedCycle+pv.estPnl))+kv('清算後可用資金',fmtM(pv.cashAfter))+
-    kv('0050 新配置（1/3）',fmtM(pv.plan.third)+'／約 '+fmtN(pv.plan.items[0].plannedShares)+' 股')+kv('00685L 核心新配置（1/3）',fmtM(pv.plan.third)+'／約 '+fmtN(pv.plan.items[1].plannedShares)+' 股')+kv('新現金池（含五階資金）',fmtM(pv.plan.cashKeep))+
-    kv('新 00685L 基準價（預設現價，可再確認）',fmtP(pv.newBase))+kv('新五階買進門檻',pv.th.map(t=>fmtP(t.buy)).join(' / '))+kv('新五階賣出門檻',pv.th.map(t=>fmtP(t.sell)).join(' / '))+'<div class="note">五階波段資金已包含在現金池中，不會重複扣除。</div></div>';
-  }
+  if(cyc&&S.prices.p685L>0){ try{ h+=rbPreviewHtml(rbPreview(S,{p685L:S.prices.p685L,p0050:S.prices.p0050||0}),'再平衡預估（以最新價格，僅供預覽）',true); }catch(e){ h+='<div class="note">'+esc(e.message)+'</div>'; } }
+  h+=riskWarnBox();
   h+='<div class="card"><h3>提醒設定（僅提醒，不自動交易）</h3><label>定期提醒<select id="rm_per"><option value="none">不提醒</option>'+[['monthly','每月'],['quarterly','每季'],['semiannual','每半年'],['custom','自訂日期']].map(x=>'<option value="'+x[0]+'"'+(R.periodic===x[0]?' selected':'')+'>'+x[1]+'</option>').join('')+'</select></label>'+
   '<label>自訂日期<input id="rm_date" type="date" value="'+esc(R.customDate||'')+'"></label><label><input id="rm_gain" type="checkbox" style="width:auto" '+(R.gainEnabled?'checked':'')+'> 啟用漲幅提醒（以目前週期基準價為依據）</label><label>漲幅門檻（%，逗號分隔，可調整的測試參數）<input id="rm_pcts" value="'+R.gainPcts.join(',')+'"></label>'+
   '<button class="btn" onclick="saveReminder()">儲存提醒設定</button><button class="btn s" onclick="ackReminder()">標記本期已檢查</button>'+
@@ -713,11 +848,21 @@ async function saveReminder(){ const pcts=$('rm_pcts').value.split(/[,，\s]+/).
   await act(d=>{ d.settings.reminder={...d.settings.reminder,periodic:per,customDate:cd,gainEnabled:$('rm_gain').checked,gainPcts:pcts.length?pcts:[30,50,70]}; }) && toast('已儲存'); }
 async function ackReminder(){ await act(d=>{ d.settings.reminder.anchor=todayStr(); if(d.settings.reminder.periodic==='custom') d.settings.reminder.periodic='none'; }) && toast('已標記'); }
 function rbOpenStart(){
-  const h='<h3>執行完整再平衡</h3><div class="warnbox">這會結束目前週期，並要求你清算「所有」持倉（0050、核心、各階波段），再依 333 重新配置。流程中途可關閉網頁，之後會恢復進度。</div>'+
-  '<div class="grid2"><label>0050 參考價<input id="rs_a" type="number" step="0.01" value="'+fmtP(S.prices.p0050)+'"></label><label>00685L 參考價<input id="rs_b" type="number" step="0.01" value="'+fmtP(S.prices.p685L)+'"></label></div>'+
-  '<label><input id="rs_ok" type="checkbox" style="width:auto"> 我了解：全部持倉都需逐筆輸入實際成交，不會自動視為成交</label><button class="btn d" onclick="rbDoStart()">確認開始再平衡</button><button class="btn s" onclick="closeModal()">取消</button>'; openModal(h);
+  if(pendingRb(S)){ go('rb'); return; }
+  const cyc=activeCycle(S); if(!cyc) return toast('沒有進行中的週期',true);
+  const legacy=legacyOf(S,cyc.id).shares>0;
+  const h='<h3>執行完整再平衡（70/30 全部重新整理）</h3><div class="warnbox">這會結束目前週期，並要求你清算「所有」持倉（00685L 核心、各階波段'+(legacy?'、舊版 0050 殘留':'')+'），再把 70% 重新配置為 00685L 核心、保留 30% 現金池。必須等所有清算與新配置都成交，才會建立新週期。流程中途可關閉網頁，之後會恢復進度。</div>'+
+  '<div class="'+(legacy?'grid2':'')+'"><label>00685L 參考價（預設最新價，也是新基準價預設值）<input id="rs_b" type="number" step="0.01" inputmode="decimal" value="'+fmtP(S.prices.p685L)+'" oninput="rbStartPrev()"></label>'+(legacy?'<label>舊版 0050 參考價<input id="rs_a" type="number" step="0.01" inputmode="decimal" value="'+fmtP(S.prices.p0050||0)+'" oninput="rbStartPrev()"></label>':'')+'</div>'+
+  '<div id="rs_prev"></div>'+
+  '<label><input id="rs_ok" type="checkbox" style="width:auto"> 我了解：全部持倉都需逐筆輸入實際成交，不會自動視為成交；實際成交後才會更新帳本</label><button class="btn d" onclick="rbDoStart()">確認開始再平衡</button><button class="btn s" onclick="closeModal()">取消</button>'; openModal(h); rbStartPrev();
 }
-async function rbDoStart(){ if(!$('rs_ok').checked) return toast('請先勾選確認',true); const refs={p0050:numC('rs_a'),p685L:numC('rs_b')}; if(await act(d=>rbStart(d,refs,todayStr()))){ closeModal(); toast('再平衡已開始'); } }
+function rbStartRefs(){ return {p685L:numC('rs_b'),p0050:$('rs_a')?numC('rs_a'):0}; }
+function rbStartPrev(){
+  const el=$('rs_prev'); if(!el) return; const refs=rbStartRefs();
+  if(!(refs.p685L>0)){ el.innerHTML='<div class="note">請輸入 00685L 參考價</div>'; return; }
+  try{ el.innerHTML=rbPreviewHtml(rbPreview(S,refs),'再平衡預覽',false); }catch(e){ el.innerHTML='<div class="note">'+esc(e.message)+'</div>'; }
+}
+async function rbDoStart(){ if(!$('rs_ok').checked) return toast('請先勾選確認',true); const refs=rbStartRefs(); if(await act(d=>rbStart(d,refs,todayStr()))){ closeModal(); go('rb'); toast('再平衡已開始'); } }
 function rbLiqHtml(rb){
   let h='<div class="card"><h3>第 1 階段：舊週期清算</h3><p class="note">逐筆輸入實際成交。全部清算完成後，才能進入重新配置。</p>'+kv('舊週期',rb.oldCycleId)+kv('再平衡前資產（參考價）',fmtM(rb.oldTotal));
   const left=rb.items.filter(i=>i.remaining>0); if(left.length) h+='<div class="warnbox">尚未完成：'+left.map(i=>slotLabel(i.key)).join('、')+'（不可建立新週期、不可重設基準價）</div>';
@@ -732,12 +877,12 @@ function rbLiqHtml(rb){
 function rbOpenLiq(key){ const rb=pendingRb(S); const i=rb.items.find(x=>x.key===key); openTrade({mode:'liq',rbId:rb.id,type:'sell',key,price:i.refPrice,shares:i.remaining,maxShares:i.remaining,title:'清算：'+slotLabel(key)}); }
 async function rbDoCancel(){ const rb=pendingRb(S); if(confirm('確定取消這次再平衡？舊週期將恢復進行中。')&&await act(d=>rbCancel(d,rb.id))) toast('已取消'); }
 function rbAllocHtml(rb){
-  const p=rb.plan; let h='<div class="card"><h3>第 2～3 階段：清算完成，新週期重新配置</h3>'+kv('舊週期資產總額（參考價）',fmtM(rb.oldTotal))+kv('舊週期已實現損益',sg(rb.oldRealized),cls(rb.oldRealized))+kv('清算後可用資金（已扣實際費稅）',fmtM(rb.cashAfterLiq))+kv('每份 1/3',fmtM(p.third))+kv('預計現金池保留（含五階資金）',fmtM(p.cashKeep))+
-  '<div class="note">五階波段資金已包含在現金池，不會重複扣除。</div>'+(rb.allocTxIds.length?'':'<div class="grid2"><label>0050 參考價<input id="rp_a" type="number" step="0.01" value="'+fmtP(rb.refs.p0050)+'"></label><label>00685L 參考價<input id="rp_b" type="number" step="0.01" value="'+fmtP(rb.refs.p685L)+'"></label></div><button class="btn s" onclick="rbDoReplan()">依新參考價重新試算</button>')+'</div>';
-  p.items.forEach(i=>{ h+='<div class="card tier '+(i.filled?'held':'trig')+'"><b>'+slotLabel(i.key)+'</b> <span class="badge'+(i.filled?'':' w')+'">'+(i.filled?'已買進 '+fmtN(i.filled)+' 股':(i.plannedShares?'待買進':'預算不足'))+'</span>'+kv('目標金額（1/3）',fmtM(i.targetAmount))+kv('參考價格',fmtP(i.refPrice))+kv('預計股數／預估成本',fmtN(i.plannedShares)+' ／ '+fmtM(i.estCost))+(i.plannedShares?'<button class="btn" onclick="rbOpenAlloc(\''+i.key+'\')">記錄實際買進</button>':'')+'</div>'; });
+  const p=rb.plan; let h='<div class="card"><h3>第 2～3 階段：清算完成，新週期重新配置（70/30）</h3>'+kv('舊週期資產總額（參考價）',fmtM(rb.oldTotal))+kv('舊週期已實現損益',sg(rb.oldRealized),cls(rb.oldRealized))+kv('清算後可用資金（已合併現金、已扣實際費稅）',fmtM(rb.cashAfterLiq))+kv('重新配置 70% 核心目標金額',fmtM(p.coreTarget))+kv('保留 30% 現金池目標',fmtM(p.cashTarget))+kv('預計現金池保留（含五階資金）',fmtM(p.cashKeep))+
+  '<div class="note">五階波段資金已包含在現金池，不會重複扣除。</div>'+(rb.allocTxIds.length?'':'<label>00685L 參考價<input id="rp_b" type="number" step="0.01" value="'+fmtP(rb.refs.p685L)+'"></label><button class="btn s" onclick="rbDoReplan()">依新參考價重新試算</button>')+'</div>';
+  p.items.forEach(i=>{ h+='<div class="card tier '+(i.filled?'held':'trig')+'"><b>'+slotLabel(i.key)+'</b> <span class="badge'+(i.filled?'':' w')+'">'+(i.filled?'已買進 '+fmtN(i.filled)+' 股':(i.plannedShares?'待買進':'預算不足'))+'</span>'+kv('目標金額',fmtM(i.targetAmount))+kv('參考價格',fmtP(i.refPrice))+kv('預計股數／預估成本',fmtN(i.plannedShares)+' ／ '+fmtM(i.estCost))+(i.plannedShares?'<button class="btn" onclick="rbOpenAlloc(\''+i.key+'\')">記錄實際買進</button>':'')+'</div>'; });
   h+='<div class="card">'+kv('目前現金池',fmtM(S.cash))+'<button class="btn" onclick="rbDoConfirm()">完成配置，前往建立新週期</button></div>'; return h;
 }
-async function rbDoReplan(){ const rb=pendingRb(S); await act(d=>rbReplan(d,rb.id,{p0050:numC('rp_a'),p685L:numC('rp_b')})); }
+async function rbDoReplan(){ const rb=pendingRb(S); await act(d=>rbReplan(d,rb.id,{p685L:numC('rp_b')})); }
 function rbOpenAlloc(key){ const rb=pendingRb(S); const i=rb.plan.items.find(x=>x.key===key); openTrade({mode:'alloc',rbId:rb.id,type:'buy',key,price:i.refPrice,shares:Math.max(i.plannedShares-i.filled,1),title:'新配置買進：'+slotLabel(key)}); }
 async function rbDoConfirm(){ const rb=pendingRb(S); await act(d=>rbConfirmAlloc(d,rb.id)); }
 function rbAwaitHtml(rb){
@@ -759,12 +904,12 @@ function renderTx(){
   kv('核心持倉損益（已實現＋未實現）',sg(m.realizedCore+m.unrCore),cls(m.realizedCore+m.unrCore))+kv('累計交易成本（手續費＋稅）',fmtM(m.feesAll))+
   '<h3 style="margin-top:12px">各階累計獲利</h3>'+TIER_KEYS.map(k=>{ const v=S.transactions.filter(t=>t.slot===k).reduce((a,t)=>a+t.realized,0); return kv('第'+ZH[k]+'階',sg(v),cls(v)); }).join('')+'</div>';
   h+=cashChart();
-  h+='<div class="card"><h3>各週期績效</h3>'+S.cycles.slice().reverse().map(c=>{ const end=c.endAssets!=null; const real=S.transactions.filter(t=>t.cycleId===c.id).reduce((a,t)=>a+t.realized,0);
-    return '<div class="card" style="margin:6px 0"><b>第 '+c.id+' 週期</b> <span class="badge">'+({active:'進行中',rebalancing:'再平衡中',ended:'已結束'}[c.status])+'</span>'+kv('期間',esc(c.startDate)+' ～ '+esc(c.endDate||'現在')+'（'+(c.performance?c.performance.days:daysBetween(c.startDate,todayStr()))+' 天）')+kv('基準價',fmtP(c.basePrice))+kv('起始資產',fmtM(c.startAssets))+kv('結束資產',end?fmtM(c.endAssets):'進行中')+(end?kv('報酬率',pctS(c.performance.returnPct),cls(c.performance.returnPct)):'')+kv('已實現損益',sg(real),cls(real))+'</div>'; }).join('')+'</div>';
+  h+='<div class="card"><h3>各週期績效</h3>'+S.cycles.slice().reverse().map(c=>{ const end=c.endAssets!=null; const real=S.transactions.filter(t=>t.cycleId===c.id).reduce((a,t)=>a+t.realized,0); const dd=cycleDrawdown(S,c);
+    return '<div class="card" style="margin:6px 0"><b>第 '+c.id+' 週期</b> <span class="badge">'+({active:'進行中',rebalancing:'再平衡中',ended:'已結束'}[c.status])+'</span>'+kv('期間',esc(c.startDate)+' ～ '+esc(c.endDate||'現在')+'（'+(c.performance?c.performance.days:daysBetween(c.startDate,todayStr()))+' 天）')+kv('基準價',fmtP(c.basePrice))+kv('起始資產',fmtM(c.startAssets))+kv('結束資產',end?fmtM(c.endAssets):'進行中')+(end?kv('報酬率',pctS(c.performance.returnPct),cls(c.performance.returnPct)):'')+kv('已實現損益',sg(real),cls(real))+kv('最大資產回撤',dd.points>1?'-'+dd.maxDD.toFixed(2)+'%（高點 '+fmtM(dd.peak)+' → 低點 '+fmtM(dd.trough)+'）':'尚無資料')+'</div>'; }).join('')+'</div>';
   const rbs=S.rebalances.filter(r=>r.phase==='done'); if(rbs.length) h+='<div class="card"><h3>再平衡前後資產變化</h3>'+rbs.map(r=>kv('#'+r.id+'（'+esc(r.completedDate||r.date)+'）',fmtM(r.oldTotal)+' → '+fmtM(r.newStartAssets))).join('')+'</div>';
   // 明細
   let list=S.transactions.slice().reverse(); if(txFilter.cycle!=='all') list=list.filter(t=>String(t.cycleId)===txFilter.cycle); if(txFilter.symbol!=='all') list=list.filter(t=>t.symbol===txFilter.symbol);
-  h+='<div class="card"><h3>交易明細（'+list.length+' 筆）</h3><div class="grid2"><label>週期<select onchange="txFilter.cycle=this.value;txFilter.limit=50;render()"><option value="all">全部</option>'+S.cycles.map(c=>'<option value="'+c.id+'"'+(txFilter.cycle==String(c.id)?' selected':'')+'>第 '+c.id+' 週期</option>').join('')+'</select></label><label>標的<select onchange="txFilter.symbol=this.value;render()"><option value="all">全部</option><option value="0050"'+(txFilter.symbol==='0050'?' selected':'')+'>0050</option><option value="00685L"'+(txFilter.symbol==='00685L'?' selected':'')+'>00685L</option></select></label></div>';
+  h+='<div class="card"><h3>交易明細（'+list.length+' 筆）</h3><div class="grid2"><label>週期<select onchange="txFilter.cycle=this.value;txFilter.limit=50;render()"><option value="all">全部</option>'+S.cycles.map(c=>'<option value="'+c.id+'"'+(txFilter.cycle==String(c.id)?' selected':'')+'>第 '+c.id+' 週期</option>').join('')+'</select></label><label>標的<select onchange="txFilter.symbol=this.value;render()"><option value="all">全部</option>'+(S.transactions.some(t=>t.symbol==='0050')?'<option value="0050"'+(txFilter.symbol==='0050'?' selected':'')+'>0050（舊版）</option>':'')+'<option value="00685L"'+(txFilter.symbol==='00685L'?' selected':'')+'>00685L</option></select></label></div>';
   list.slice(0,txFilter.limit).forEach(t=>{ h+='<div class="card" style="margin:6px 0"><b>'+esc(t.date)+'　'+esc(t.symbol)+' '+(t.slot&&t.slot!=='0050'?esc(slotLabel(t.slot).replace('00685L ','')):'')+'</b> <span class="badge '+(t.type==='sell'?'':'')+'">'+typeLabel[t.type]+'</span> <span class="badge">'+phaseLabel[t.phase]+'</span> <span class="badge">週期 '+t.cycleId+'</span>'+
     (t.type==='cash'?kv('金額',sg(t.amount),cls(t.amount))+kv('備註',esc(t.note)):kv('價格 × 股數',fmtP(t.price)+' × '+fmtN(t.shares))+kv('成交金額',fmtM(t.amount))+kv('手續費／證交稅',fmtM(t.fee)+' ／ '+fmtM(t.tax))+(t.type==='sell'?kv('實現損益',sg(t.realized),cls(t.realized)):''))+kv('交易後現金池',fmtM(t.cashAfter))+'</div>'; });
   if(list.length>txFilter.limit) h+='<button class="btn s" onclick="txFilter.limit+=50;render()">顯示更多</button>';
@@ -787,11 +932,11 @@ function exportCyclesCSV(){ const head=['週期','狀態','開始日期','結束
 // ============ 設定與備份 ============
 function renderSettings(){
   const f=S.settings.fees; let h='<div class="card"><h3>交易成本</h3><div class="grid2"><label>買進手續費率<input id="f_b" type="number" step="0.000001" value="'+f.buyRate+'"></label><label>賣出手續費率<input id="f_s" type="number" step="0.000001" value="'+f.sellRate+'"></label><label>手續費折扣（0.6＝6折）<input id="f_d" type="number" step="0.01" value="'+f.discount+'"></label><label>證券交易稅率（ETF 0.1%）<input id="f_t" type="number" step="0.0001" value="'+f.taxRate+'"></label><label>整股最低手續費（元）<input id="f_mw" type="number" step="1" value="'+f.minFeeWhole+'"></label><label>零股最低手續費（元）<input id="f_mo" type="number" step="1" value="'+f.minFeeOdd+'"></label></div><label>建議股數模式<select id="f_lot"><option value="odd"'+(S.settings.lotMode==='odd'?' selected':'')+'>零股</option><option value="whole"'+(S.settings.lotMode==='whole'?' selected':'')+'>整股（1,000 股）</option></select></label><button class="btn" onclick="saveFees()">儲存</button><div class="note">預設為台灣券商常見費率（0.1425%、可自行折扣；ETF 證交稅 0.1%）。預估損益會扣除這些成本；實際交易以你輸入的成交費用為準。</div></div>';
-  h+='<div class="card"><h3>資金調整</h3><p class="note">用於入金、出金或股息入帳（會記錄為可追溯的交易）。</p><div class="grid2"><label>金額（元，出金填負數）<input id="ca_amt" type="number" step="1"></label><label>備註<input id="ca_note" placeholder="例如：0050 股息"></label></div><button class="btn s" onclick="doCash()">記錄資金調整</button></div>';
+  h+='<div class="card"><h3>資金調整</h3><p class="note">用於入金、出金或股息入帳（會記錄為可追溯的交易）。</p><div class="grid2"><label>金額（元，出金填負數）<input id="ca_amt" type="number" step="1"></label><label>備註<input id="ca_note" placeholder="例如：00685L 配息、入金"></label></div><button class="btn s" onclick="doCash()">記錄資金調整</button></div>';
   h+='<div class="card"><h3>資料備份與還原</h3><div class="warnbox">資料保存在「目前瀏覽器、目前網址來源」的本機儲存空間（IndexedDB）。清除瀏覽器資料、變更網址來源（例如換檔案位置或網域）或更換裝置，都可能讀不到資料。請定期匯出 JSON 備份。</div>'+
   '<div class="row-end"><button class="btn" onclick="exportJSON()">匯出完整 JSON 備份</button><button class="btn s" onclick="exportCSV()">匯出交易 CSV</button><button class="btn s" onclick="exportCyclesCSV()">匯出週期 CSV</button></div><label>匯入 JSON 備份<input id="imp" type="file" accept=".json,application/json" onchange="importFile(this)"></label><button class="btn d" onclick="clearData()">清除所有資料</button></div>';
   h+='<div class="card"><h3>內建自動測試</h3><p class="note">以模擬資料驗證計算引擎、再平衡與資料庫（不會動到你的真實資料）。</p><button class="btn s" onclick="runTests()">執行測試與模擬案例</button></div>';
-  h+='<div class="card"><h3>資料庫資訊</h3>'+kv('資料庫',DB_NAME+' v'+DB_VERSION)+kv('資料版本',SCHEMA)+kv('交易筆數',S.transactions.length)+kv('週期數',S.cycles.length)+'<div class="note">基準價與門檻以 0.01 元為單位四捨五入。理論價格（門檻）、預估成交（建議）與實際成交（你輸入並入帳）在系統中分開處理。</div></div>';
+  h+='<div class="card"><h3>資料庫資訊</h3>'+kv('資料庫',DB_NAME+' v'+DB_VERSION)+kv('資料版本（SCHEMA）',SCHEMA)+kv('策略版本','70/30 正二現金版')+kv('交易筆數',S.transactions.length)+kv('週期數',S.cycles.length)+'<div class="note">基準價與門檻以 0.01 元為單位四捨五入。理論價格（門檻）、預估成交（建議）與實際成交（你輸入並入帳）在系統中分開處理。</div></div>';
   return h;
 }
 async function saveFees(){ const v=id=>parseFloat($(id).value); const f={buyRate:v('f_b'),sellRate:v('f_s'),discount:v('f_d'),taxRate:v('f_t'),minFeeWhole:v('f_mw'),minFeeOdd:v('f_mo')};
@@ -828,7 +973,7 @@ async function dbTests(){
     db2.close(); await new Promise(r=>{ const q=indexedDB.deleteDatabase(NAME); q.onsuccess=q.onerror=q.onblocked=()=>r(); });
   }catch(e){ ok('13 IndexedDB 測試',false,e.message); }
   // 備份 round trip
-  const T=newState(); initialize(T,{date:'2026-01-02',base:800,p0050:10000,p685L:800,cash:10000000,holdings:[{key:'core',shares:1000,avgCost:800}]});
+  const T=newState(); initialize(T,{date:'2026-01-02',base:800,p685L:800,cash:10000000,holdings:[{key:'core',shares:1000,avgCost:800}]});
   recordNormal(T,{id:uid(),date:'2026-01-03',slot:'1',type:'buy',price:720,shares:1000,fee:2000,tax:0});
   const json=JSON.stringify(exportObj(T)); const back=JSON.parse(json); const err=validateBackup(back);
   const T2=stateFromStores(clone(back.stores));
@@ -836,6 +981,7 @@ async function dbTests(){
   ok('14b 格式錯誤的備份被拒絕',!!validateBackup({app:'x'})&&!!validateBackup({app:'333StrategyDB',schemaVersion:99,stores:{}}));
   const csv=txCSV(T); const lines=csv.split('\r\n');
   ok('15 CSV 匯出：標題＋每筆一列，含 BOM',lines.length===1+T.transactions.length&&csv.charCodeAt(0)===0xFEFF,lines.length+' 列');
+  migrationTests().forEach(x=>R.push(x));
   return R;
 }
 async function runTests(){
