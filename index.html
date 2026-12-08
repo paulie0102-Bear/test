@@ -69,10 +69,13 @@ nav button.on{color:var(--pri);font-weight:700}
 .floor{display:flex;align-items:center;gap:10px;padding:11px 12px;border-bottom:1px solid var(--bd);background:var(--card);border-left:6px solid transparent}
 .floor:last-child{border-bottom:0}.floor .fl{font-weight:800;font-size:18px;width:44px}.floor .rg{flex:1;font-size:13px;color:var(--mut);min-width:0}.floor .sh{text-align:right;font-weight:600;min-width:0}
 .floor.cur{background:rgba(36,87,214,.14);border-left-color:var(--pri)}.floor.cur .fl::after{content:"◀";color:var(--pri);font-size:12px;margin-left:3px}
+/* 金額隱私：未聚焦的金額輸入框以圓點顯示（點入編輯時才顯示內容） */
+body.priv input:is(#su_cash,#su_m0050,#su_m685,#su_base,#pc_0050,#pc_685,#sp_0050,#sp_685,#fl_price,#ce,#tf_price,#tf_fee,#tf_oth,#fw_amt,#st_base,#mc_cash,#nf_base,#f_mw,#f_mo):not(:focus):not(:placeholder-shown){color:transparent;-webkit-text-fill-color:transparent;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='8' fill='%23808a99'%3E%3Ccircle cx='4' cy='4' r='3'/%3E%3Ccircle cx='15' cy='4' r='3'/%3E%3Ccircle cx='26' cy='4' r='3'/%3E%3Ccircle cx='37' cy='4' r='3'/%3E%3Ccircle cx='48' cy='4' r='3'/%3E%3Ccircle cx='59' cy='4' r='3'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:10px center}
+body.priv .pos,body.priv .neg{color:inherit}
 </style>
 </head>
 <body>
-<header><b>股價樓層管理器</b><span id="hdr"></span><button id="gear" class="gear" style="display:none" onclick="go('set')" aria-label="設定">⚙</button></header>
+<header><b>股價樓層管理器</b><span id="hdr" style="margin-left:auto"></span><button id="eye" class="gear" onclick="togglePriv()"></button><button id="gear" class="gear" style="display:none" onclick="go('set')" aria-label="設定">⚙</button></header>
 <main id="view"><div class="card">載入中…</div></main>
 <nav id="nav" style="display:none">
 <button data-p="home" onclick="go('home')">資產總覽</button>
@@ -86,6 +89,7 @@ nav button.on{color:var(--pri);font-weight:700}
 <script>
 // ===== ENGINE START =====
 // 金額與價格一律以「分」(整數)；股數為整數。避免浮點誤差。
+const APP_VERSION = 'v1.1.0';
 const SCHEMA = 2, DB_NAME = 'InvestmentStrategyDB';
 const STORE_NAMES = ['Settings','Assets','Cycles','TierStates','Transactions','CashFlows','PriceHistory','Rebalances'];
 const FLOORS = [7,6,5,4,3,2,1];
@@ -514,24 +518,80 @@ async function runTests(){
   openModal('<h3>測試中…</h3>');
   const e=runEngineTests(); let all=e.results; try{ all=all.concat(await dbTests()); }catch(x){ all.push({name:'瀏覽器測試',pass:false,detail:x.message}); }
   const pass=all.filter(r=>r.pass).length;
-  openModal('<h3>測試結果：'+pass+' / '+all.length+' 通過</h3>'+all.map(r=>'<div class="kv"><span>'+(r.pass?'✅':'❌')+' '+esc(r.name)+(r.detail?'<br><small>'+esc(r.detail)+'</small>':'')+'</span></div>').join('')+'<h3 style="margin-top:14px">模擬案例</h3>'+e.log.map(l=>'<div class="note">• '+esc(l)+'</div>').join('')+'<button class="btn s" onclick="closeModal()">關閉</button>');
+  openModal('<h3>測試結果：'+pass+' / '+all.length+' 通過</h3>'+all.map(r=>'<div class="kv"><span>'+(r.pass?'✅':'❌')+' '+esc(r.name)+(r.detail&&!hideMoney?'<br><small>'+esc(r.detail)+'</small>':'')+'</span></div>').join('')+'<h3 style="margin-top:14px">模擬案例</h3>'+(hideMoney?'<div class="note">金額隱藏中，解除遮蔽後重新執行可查看明細。</div>':e.log.map(l=>'<div class="note">• '+esc(l)+'</div>').join(''))+'<button class="btn s" onclick="closeModal()">關閉</button>');
 }
 
 // ============ 共用 UI 工具 ============
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const p2=n=>String(n).padStart(2,'0');
-const fmtM=c=>(c/100).toLocaleString('zh-TW',{minimumFractionDigits:0,maximumFractionDigits:2});
-const fmtP=c=>(c/100).toFixed(2);
+const MO='\u2063', MC='\u2064', MASK='••••••';
+const money=v=>MO+v+MC;
+const rawP=c=>(c/100).toFixed(2);   // 只給輸入框 value 使用
+const fmtM=c=>money((c/100).toLocaleString('zh-TW',{minimumFractionDigits:0,maximumFractionDigits:2}));
+const fmtP=c=>money(rawP(c));
 const fmtN=n=>Number(n).toLocaleString('zh-TW');
-const sg=x=>(x>0?'+':'')+fmtM(x);
-const pctS=x=>(x>=0?'+':'')+x.toFixed(2)+'%';
+const sg=x=>money((x>0?'+':'')+(x/100).toLocaleString('zh-TW',{maximumFractionDigits:2}));
+const pctS=x=>money((x>=0?'+':'')+x.toFixed(2)+'%');   // 僅用於資產漲跌（損益）
 const cls=v=>v>0?'pos':v<0?'neg':'';
 const numC=id=>{ const el=$(id); if(!el||el.value==='') return NaN; const v=parseFloat(el.value); return isNaN(v)?NaN:Math.round(v*100); };
 const numI=id=>{ const el=$(id); if(!el||el.value==='') return 0; const v=parseInt(el.value,10); return isNaN(v)?NaN:v; };
 const kv=(l,v,c)=>'<div class="kv"><span>'+l+'</span><b class="'+(c||'')+'">'+v+'</b></div>';
 const fmtTime=ts=>{ if(!(ts>0)) return '尚未輸入'; const d=new Date(ts); return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes()); };
-let toastT; function toast(m,err){ const t=$('toast'); t.textContent=m; t.className=err?'err':''; t.style.display='block'; clearTimeout(toastT); toastT=setTimeout(()=>t.style.display='none',err?5500:2600); }
+// ============ 金額隱私（只改畫面文字，不碰資料、不重算） ============
+let hideMoney=true, rememberPriv=false;
+try{ rememberPriv=localStorage.getItem('inv.privRemember')==='1'; if(rememberPriv) hideMoney=localStorage.getItem('inv.privHidden')!=='0'; }catch(e){}
+const MARKED=/\u2063[^\u2064]*\u2064/g;
+const maskStr=s=>hideMoney?String(s).replace(MARKED,MASK).replace(/(需要|現有) [\d.]+/g,'$1 '+MASK):String(s);
+const ask=m=>confirm(maskStr(m));
+function paintText(n){ if(n.data.indexOf(MO)>=0) n._raw=n.data; else if(n._raw===undefined||n.data!==n._shown) return;
+  const v=hideMoney?n._raw.replace(MARKED,MASK):n._raw; n._shown=v; if(n.data!==v) n.data=v; }
+function paintEl(el){ if(el.nodeType===3) return paintText(el); if(el.nodeType!==1) return;
+  const w=document.createTreeWalker(el,NodeFilter.SHOW_TEXT); let n; while((n=w.nextNode())) paintText(n);
+  [el,...el.querySelectorAll('input')].forEach(i=>{ if(i.tagName!=='INPUT') return; const p=i.getAttribute('placeholder');
+    if(p===null) i.setAttribute('placeholder',' '); else if(p.indexOf(MO)>=0) i._ph=p;
+    if(i._ph) i.setAttribute('placeholder',hideMoney?i._ph.replace(MARKED,MASK):i._ph.replace(/[\u2063\u2064]/g,'')); }); }
+function paintPriv(){ document.body.classList.toggle('priv',hideMoney); const b=$('eye');
+  b.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">'+(hideMoney?'<path d="M3 9c5 7 13 7 18 0M6 13l-2 3M12 14v4M18 13l2 3"/>':'<path d="M2 12c5-8 15-8 20 0-5 8-15 8-20 0z"/><circle cx="12" cy="12" r="3"/>')+'</svg>';
+  b.setAttribute('aria-label',hideMoney?'顯示金額':'隱藏金額'); paintEl(document.body); }
+function savePriv(){ try{ localStorage.setItem('inv.privRemember',rememberPriv?'1':'0'); localStorage.setItem('inv.privHidden',hideMoney?'1':'0'); }catch(e){} }
+function togglePriv(){ hideMoney=!hideMoney; savePriv(); paintPriv(); }
+new MutationObserver(list=>list.forEach(m=>{ if(m.type==='characterData') paintText(m.target); else m.addedNodes.forEach(paintEl); })).observe(document.body,{childList:true,subtree:true,characterData:true});
+paintPriv();
+
+// ============ 版本更新（只處理程式快取，完全不碰 IndexedDB） ============
+let updating=false;
+const updateBlocker=()=>pendingRb(S)?'再平衡尚未完成，請先完成或取消後再更新。':($('modal').classList.contains('show')||busy)?'有尚未確認的操作，請先完成或取消後再更新。':'';
+function swAsk(w,type){ return new Promise((res,rej)=>{ const c=new MessageChannel(), t=setTimeout(()=>rej(new Error('逾時')),30000);
+  c.port1.onmessage=e=>{ clearTimeout(t); e.data.ok?res(e.data):rej(new Error(e.data.error)); }; w.postMessage({type},[c.port2]); }); }
+const swSettled=w=>new Promise((res,rej)=>{ const f=()=>{ if(w.state==='installing') return; w.removeEventListener('statechange',f); w.state==='redundant'?rej(new Error('安裝失敗')):res(); }; w.addEventListener('statechange',f); f(); });
+const upMsg=m=>{ const el=$('up_msg'); if(el) el.textContent=m; };
+async function checkUpdate(){
+  if(updating) return; const why=updateBlocker(); if(why) return toast(why,true);
+  updating=true; upMsg('正在檢查更新…');
+  try{
+    if(!('serviceWorker' in navigator)) throw new Error('不支援 Service Worker');
+    const reg=await navigator.serviceWorker.register('sw.js',{updateViaCache:'none'});
+    await reg.update(); if(reg.installing) await swSettled(reg.installing);
+    await navigator.serviceWorker.ready;
+    const r=await swAsk(reg.waiting||reg.active,'check');
+    if(!r.update&&!reg.waiting){ upMsg('目前已是最新版本。'); toast('目前已是最新版本。'); }
+    else{
+      upMsg('新版本 '+(r.version||'')+' 已下載完成。');
+      if(confirm('新版本 '+(r.version||'')+' 已準備好，要立即重新載入嗎？')){
+        const w=updateBlocker(); if(w) toast(w,true);
+        else{
+          await swAsk(reg.waiting||reg.active,'apply');
+          try{ sessionStorage.setItem('inv.updated','1'); }catch(e){}
+          location.reload();
+        }
+      }
+    }
+  }catch(e){ console.error(e); upMsg('更新失敗，請檢查網路連線後再試一次。'); toast('更新失敗，請檢查網路連線後再試一次。',true); }
+  updating=false;
+}
+
+let toastT; function toast(m,err){ m=maskStr(m); const t=$('toast'); t.textContent=m; t.className=err?'err':''; t.style.display='block'; clearTimeout(toastT); toastT=setTimeout(()=>t.style.display='none',err?5500:2600); }
 function openModal(h){ $('sheet').innerHTML=h; $('modal').classList.add('show'); }
 function closeModal(){ $('modal').classList.remove('show'); }
 function go(p){ page=p; render(); window.scrollTo(0,0); }
@@ -663,7 +723,7 @@ function openTrade(sym,side,o){
   TF=Object.assign({mode:'trade',id:uid(),symbol:sym,side},o||{}); let h='<h3>'+(TF.title||((side==='buy'?'買進 ':'賣出 ')+sym))+'</h3>';
   if(TF.mode==='trade'&&is685){ const cur=floorOf(cyc,p)||7; let def=cur; if(side==='sell'&&getFloor(S,cyc.id,cur).shares===0){ const withSh=FLOORS.filter(f=>getFloor(S,cyc.id,f).shares>0); if(withSh.length) def=withSh.sort((a,b)=>Math.abs(a-cur)-Math.abs(b-cur))[0]; }
     const rr=floorRanges(cyc); h+='<label>'+(side==='buy'?'買進':'賣出')+'樓層<select id="tf_floor" onchange="tfCalc()">'+FLOORS.map(f=>{ const r=rr&&rr.find(x=>x.floor===f); return '<option value="'+f+'"'+(f===def?' selected':'')+'>'+f+'F'+(r?'（'+rg(r)+'）':'')+'・持 '+fmtN(getFloor(S,cyc.id,f).shares)+' 股</option>'; }).join('')+'</select></label>'; }
-  h+='<label>交易日期<input id="tf_date" type="date" value="'+todayStr()+'"></label><div class="grid2"><label>實際成交價格<input id="tf_price" type="number" step="0.01" inputmode="decimal" value="'+(TF.price>0?fmtP(TF.price):(p>0?fmtP(p):''))+'" oninput="tfReset()"></label><label>實際成交股數<input id="tf_shares" type="number" step="1" inputmode="numeric" value="'+(TF.shares||'')+'" oninput="tfReset()"></label></div>'+
+  h+='<label>交易日期<input id="tf_date" type="date" value="'+todayStr()+'"></label><div class="grid2"><label>實際成交價格<input id="tf_price" type="number" step="0.01" inputmode="decimal" value="'+(TF.price>0?rawP(TF.price):(p>0?rawP(p):''))+'" oninput="tfReset()"></label><label>實際成交股數<input id="tf_shares" type="number" step="1" inputmode="numeric" value="'+(TF.shares||'')+'" oninput="tfReset()"></label></div>'+
   '<div class="grid2"><label>手續費（元）<input id="tf_fee" type="number" step="1" inputmode="numeric" oninput="this.dataset.m=1;tfCalc()"></label><label>其他交易成本（元，如證交稅）<input id="tf_oth" type="number" step="1" inputmode="numeric" oninput="this.dataset.m=1;tfCalc()"></label></div><label>備註（選填）<input id="tf_note"></label><div class="note">手續費與其他成本已帶入依「設定」費率的試算值，請依券商成交單修改。</div><div id="tf_sum"></div><button class="btn '+(side==='buy'?'buyb':'sellb')+'" onclick="tfSubmit()">確認成交並入帳</button><button class="btn s" onclick="closeModal()">取消</button>';
   openModal(h); tfCalc();
 }
@@ -685,7 +745,7 @@ async function tfSubmit(){
   const o=TF, price=numC('tf_price'), sh=parseInt($('tf_shares').value), date=$('tf_date').value||todayStr(), note=$('tf_note').value;
   const fee=Math.round((parseFloat($('tf_fee').value)||0)*100), oth=Math.round((parseFloat($('tf_oth').value)||0)*100), floor=(o.symbol==='00685L'&&o.mode==='trade')?+$('tf_floor').value:0;
   if(!(price>0)||!(sh>0)) return toast('請輸入有效的成交價格與股數',true); if(o.sent) return;
-  if(!confirm('確認入帳？\n'+(o.side==='buy'?'買進 ':'賣出 ')+o.symbol+(floor?'（'+floor+'F）':'')+'  '+fmtP(price)+' × '+fmtN(sh)+' 股\n手續費 '+fmtM(fee)+'，其他成本 '+fmtM(oth)+'\n此動作會更新帳務並新增一筆交易紀錄。')) return;
+  if(!ask('確認入帳？\n'+(o.side==='buy'?'買進 ':'賣出 ')+o.symbol+(floor?'（'+floor+'F）':'')+'  '+fmtP(price)+' × '+fmtN(sh)+' 股\n手續費 '+fmtM(fee)+'，其他成本 '+fmtM(oth)+'\n此動作會更新帳務並新增一筆交易紀錄。')) return;
   const t={id:o.id,date,symbol:o.symbol,side:o.side,price,shares:sh,floor,fee,other:oth,note}; o.sent=true;
   const r=await act(d=>o.mode==='trade'?recordTrade(d,t):o.mode==='liq'?rbLiquidate(d,o.rbId,t):rbAllocate(d,o.rbId,t));
   if(r){ closeModal(); toast('已入帳'); } else o.sent=false;
@@ -696,7 +756,7 @@ function openFlow(type){
 }
 async function doFlow(type){
   const a=numC('fw_amt'); if(!(a>0)) return toast('請輸入大於 0 的金額',true); if(TF.sent) return;
-  if(!confirm('確認'+(type==='deposit'?'入金 ':'提領 ')+fmtM(a)+' 元？')) return; TF.sent=true;
+  if(!ask('確認'+(type==='deposit'?'入金 ':'提領 ')+fmtM(a)+' 元？')) return; TF.sent=true;
   if(await act(d=>recordCashFlow(d,{id:TF.id,date:$('fw_date').value||todayStr(),amount:a,type,note:$('fw_note').value}))){ closeModal(); toast('已記錄'); } else TF.sent=false;
 }
 
@@ -730,14 +790,16 @@ function baseHtmlPreview(){ const b=numC('st_base'), d=[1,2,3,4,5].map(i=>parseF
 function baseLive(){ const el=$('st_prev'); if(el) el.innerHTML=baseHtmlPreview(); }
 function renderSettings(){
   const f=S.settings.fees, cyc=currentCycle(S), drops=cyc.drops||DEFAULT_DROPS;
-  let h=rbWarn()+'<div class="card"><h3>00685L 基準價與跌幅門檻</h3><label>基準價（元）<input id="st_base" type="number" step="0.01" inputmode="decimal" value="'+(cyc.basePrice>0?fmtP(cyc.basePrice):'')+'" oninput="baseLive()"></label><div class="grid3" style="grid-template-columns:repeat(5,1fr)">'+drops.map((d,i)=>'<label>'+(i+1)+'<input id="st_d'+(i+1)+'" type="number" step="0.1" inputmode="decimal" value="'+d+'" oninput="baseLive()"></label>').join('')+'</div><div class="note">五個門檻的跌幅（%），須由小到大；預設 10/20/30/40/50。</div><div id="st_prev"></div><button class="btn" onclick="previewBase()">檢視並修改</button><div class="note">修改前會顯示新舊樓層範圍並要求確認；只改設定，不會移動股數、現金或新增交易。</div></div>';
+  let h=rbWarn()+'<div class="card"><h3>App 版本</h3>'+kv('目前版本',APP_VERSION)+'<button class="btn" onclick="checkUpdate()">更新到最新版本</button><div id="up_msg" class="note"></div></div>';
+  h+='<div class="card"><h3>金額隱私</h3><div class="note">按上方眼睛圖示切換。預設每次開啟 App 都隱藏金額。</div><label><input type="checkbox"'+(rememberPriv?' checked':'')+' onchange="rememberPriv=this.checked;savePriv()">記住上次的遮蔽狀態</label></div>';
+  h+='<div class="card"><h3>00685L 基準價與跌幅門檻</h3><label>基準價（元）<input id="st_base" type="number" step="0.01" inputmode="decimal" value="'+(cyc.basePrice>0?rawP(cyc.basePrice):'')+'" oninput="baseLive()"></label><div class="grid3" style="grid-template-columns:repeat(5,1fr)">'+drops.map((d,i)=>'<label>'+(i+1)+'<input id="st_d'+(i+1)+'" type="number" step="0.1" inputmode="decimal" value="'+d+'" oninput="baseLive()"></label>').join('')+'</div><div class="note">五個門檻的跌幅（%），須由小到大；預設 10/20/30/40/50。</div><div id="st_prev"></div><button class="btn" onclick="previewBase()">檢視並修改</button><div class="note">修改前會顯示新舊樓層範圍並要求確認；只改設定，不會移動股數、現金或新增交易。</div></div>';
   h+='<div class="card"><h3>目前價格（手動輸入）</h3><div class="grid2"><label>0050<input id="sp_0050" type="number" step="0.01" inputmode="decimal" placeholder="'+(px(S,'0050')?fmtP(px(S,'0050')):'')+'"></label><label>00685L<input id="sp_685" type="number" step="0.01" inputmode="decimal" placeholder="'+(px(S,'00685L')?fmtP(px(S,'00685L')):'')+'"></label></div><button class="btn" onclick="savePrices(\'sp_0050\',\'sp_685\')">更新價格</button></div>';
   h+='<div class="card"><h3>交易成本</h3><div class="grid2"><label>買進手續費率<input id="f_b" type="number" step="0.000001" value="'+f.buyRate+'"></label><label>賣出手續費率<input id="f_s" type="number" step="0.000001" value="'+f.sellRate+'"></label><label>手續費折扣（0.6＝6折）<input id="f_d" type="number" step="0.01" value="'+f.discount+'"></label><label>證券交易稅率<input id="f_t" type="number" step="0.0001" value="'+f.taxRate+'"></label><label>整股最低手續費（元）<input id="f_mw" type="number" step="1" value="'+f.minFeeWhole+'"></label><label>零股最低手續費（元）<input id="f_mo" type="number" step="1" value="'+f.minFeeOdd+'"></label></div><label>預設現金分份數（再平衡後建議值）<input id="f_pt" type="number" min="0" step="1" value="'+S.settings.defaultPortions+'"></label><button class="btn" onclick="saveFees()">儲存</button><div class="note">費率與折扣由你自行設定，不內建任何券商費率；它們只用來帶入試算值，實際成本以你輸入的成交費用為準。</div></div>';
   h+='<div class="card"><h3>資產狀態修正（不產生交易紀錄）</h3><div class="grid2"><label>現金（元）<input id="mc_cash" type="number" min="0" step="1" value="'+(S.cash/100)+'"></label><label>0050 持有股數<input id="mc_0050" type="number" min="0" step="1" value="'+S.holdings['0050'].shares+'"></label></div><button class="btn" onclick="saveManual()">儲存修正</button><button class="btn s" onclick="go(\'floors\')">到「股價樓層」修正 00685L 與份數</button></div>';
   h+='<div class="card"><h3>再平衡</h3><div class="note">全部清算後依新配置重新買進，並建立新週期。流程可中斷、可恢復。</div><button class="btn d" onclick="go(\'rb\')">進入再平衡</button></div>';
   h+='<div class="card"><h3>資料備份與還原</h3>'+kv('上次備份',fmtTime(S.settings.backupAt))+'<div class="warnbox">資料保存在「目前瀏覽器、目前網址來源」的本機儲存空間（IndexedDB）。清除瀏覽器資料、變更網址來源或更換裝置，都可能讀不到資料，請定期匯出 JSON 備份。</div><div class="row-end"><button class="btn" onclick="exportJSON()">匯出完整 JSON 備份</button><button class="btn s" onclick="exportCSV()">匯出交易 CSV</button></div><label>還原 JSON 備份（還原前會先確認）<input id="imp" type="file" accept=".json,application/json" onchange="importFile(this)"></label><button class="btn d" onclick="clearData()">清除所有資料</button></div>';
   h+='<div class="card"><h3>內建自動測試</h3><p class="note">以模擬資料驗證計算、再平衡與資料庫（不會動到你的真實資料）。</p><button class="btn s" onclick="runTests()">執行測試與模擬案例</button></div>';
-  return h+'<div class="card"><h3>資料版本資訊</h3>'+kv('資料庫',DB_NAME+' v'+DB_VERSION)+kv('資料版本（SCHEMA）',SCHEMA)+kv('交易筆數',S.transactions.length)+kv('資金流動筆數',S.cashFlows.length)+kv('週期數',S.cycles.length)+kv('程式快取版本','invest-floors-v1')+'</div>';
+  return h+'<div class="card"><h3>資料版本資訊</h3>'+kv('資料庫',DB_NAME+' v'+DB_VERSION)+kv('資料版本（SCHEMA）',SCHEMA)+kv('交易筆數',S.transactions.length)+kv('資金流動筆數',S.cashFlows.length)+kv('週期數',S.cycles.length)+kv('程式版本',APP_VERSION)+'</div>';
 }
 function previewBase(){
   const cyc=activeCycle(S); if(!cyc) return toast('再平衡進行中不可修改基準價',true); const b=numC('st_base'), d=[1,2,3,4,5].map(i=>parseFloat($('st_d'+i).value));
@@ -783,7 +845,7 @@ function rbLiqHtml(rb){
   return h+'<div class="card">'+kv('目前現金',fmtM(S.cash))+(rb.liqTxIds.length?'':'<button class="btn s" onclick="rbDoCancel()">取消本次再平衡</button>')+'</div>';
 }
 function rbOpen(mode,sym,sh){ const rb=pendingRb(S); openTrade(sym,mode==='liq'?'sell':'buy',{mode,rbId:rb.id,shares:sh||0,price:px(S,sym),title:(mode==='liq'?'清算：':'新配置買進：')+sym}); }
-async function rbDoCancel(){ const rb=pendingRb(S); if(confirm('確定取消這次再平衡？舊週期將恢復進行中。')&&await act(d=>rbCancel(d,rb.id))) toast('已取消'); }
+async function rbDoCancel(){ const rb=pendingRb(S); if(ask('確定取消這次再平衡？舊週期將恢復進行中。')&&await act(d=>rbCancel(d,rb.id))) toast('已取消'); }
 function rbAllocHtml(rb){
   const T=S.settings.targets, ok=targetsOk(T); let h='<div class="card"><h3>步驟 3：新配置買進</h3><p class="note">清算完成，現金已合併。請輸入重新買進 0050 與 00685L 的實際成交（可分多筆）。</p>'+kv('清算後現金',fmtM(rb.cashAfterLiq))+kv('目前現金',fmtM(S.cash))+
   (ok?kv('依目標配置的理想金額（僅參考）','0050 '+fmtM(Math.round(rb.cashAfterLiq*T.p0050/100))+'／00685L '+fmtM(Math.round(rb.cashAfterLiq*T.p685L/100))+'／現金 '+fmtM(Math.round(rb.cashAfterLiq*T.cash/100))):'')+'</div>';
@@ -791,11 +853,11 @@ function rbAllocHtml(rb){
     h+='<div class="card tier '+(n?'held':'')+'"><b>'+s+'</b> <span class="badge'+(n?'':' w')+'">'+(n?'已買進 '+fmtN(n)+' 股':'尚未買進')+'</span>'+(n?kv('買進金額',fmtM(amt)):'')+'<button class="btn buyb" onclick="rbOpen(\'alloc\',\''+s+'\',0)">'+(n?'補記買進':'記錄實際買進')+'</button></div>'; });
   return h+'<div class="card">'+kv('目前現金',fmtM(S.cash))+'<button class="btn" onclick="rbDoConfirm()">確認新配置，前往建立新週期</button></div>';
 }
-async function rbDoConfirm(){ const rb=pendingRb(S); if(!rb.allocTxIds.length&&!confirm('尚未記錄任何買進，確定要以全現金建立新週期？')) return; await act(d=>rbConfirmAlloc(d,rb.id)); }
+async function rbDoConfirm(){ const rb=pendingRb(S); if(!rb.allocTxIds.length&&!ask('尚未記錄任何買進，確定要以全現金建立新週期？')) return; await act(d=>rbConfirmAlloc(d,rb.id)); }
 function rbFinalHtml(rb){
   const cyc=S.cycles.find(c=>c.id===rb.oldCycleId), drops=cyc.drops||DEFAULT_DROPS, base=px(S,'00685L')||cyc.basePrice, pt=S.settings.defaultPortions;
   return '<div class="card"><h3>步驟 4：建立新週期</h3>'+kv('清算後現金（合併）',fmtM(rb.cashAfterLiq))+kv('目前現金',fmtM(S.cash))+kv('0050／00685L 持股',fmtN(S.holdings['0050'].shares)+' ／ '+fmtN(S.holdings['00685L'].shares))+
-  '<label>新的 00685L 基準價（元）<input id="nf_base" type="number" step="0.01" inputmode="decimal" value="'+(base>0?fmtP(base):'')+'" oninput="rbFinalPrev()"></label><div class="note">跌幅門檻沿用目前設定：'+drops.join('/')+'（%）。七個樓層會重新計算；新週期的 00685L 股數先放在 7F，之後可在「股價樓層」重新分配。</div><div id="nf_prev"></div>'+
+  '<label>新的 00685L 基準價（元）<input id="nf_base" type="number" step="0.01" inputmode="decimal" value="'+(base>0?rawP(base):'')+'" oninput="rbFinalPrev()"></label><div class="note">跌幅門檻沿用目前設定：'+drops.join('/')+'（%）。七個樓層會重新計算；新週期的 00685L 股數先放在 7F，之後可在「股價樓層」重新分配。</div><div id="nf_prev"></div>'+
   '<div class="grid2"><label>現金分成幾份<input id="nf_pt" type="number" min="0" step="1" value="'+pt+'"></label><label>目前可用份數<input id="nf_pa" type="number" min="0" step="1" value="'+pt+'"></label></div>'+
   '<h3>舊週期歷史交易紀錄</h3><label style="color:var(--tx)"><input type="radio" name="nf_h" value="keep" checked style="width:auto"> A. 保留歷史交易紀錄（建立新週期，新舊週期可分別檢視）</label><label style="color:var(--tx)"><input type="radio" name="nf_h" value="reset" style="width:auto"> B. 歸零歷史交易紀錄（清除舊週期交易紀錄；現金、持股與設定保留）</label>'+
   '<div class="note">開始再平衡時已自動下載一份備份；若選 B，建議再匯出一次。<button class="btn s" onclick="exportJSON()">再匯出一次備份</button></div><label>若選 B，請輸入「歸零」確認<input id="nf_cf"></label>'+
@@ -805,7 +867,7 @@ function rbFinalPrev(){ const el=$('nf_prev'); if(!el) return; const rb=pendingR
 async function rbDoFinal(){
   const rb=pendingRb(S), cyc=S.cycles.find(c=>c.id===rb.oldCycleId), b=numC('nf_base'), pt=Number($('nf_pt').value), pa=Number($('nf_pa').value), hm=document.querySelector('input[name=nf_h]:checked').value;
   if(!(b>0)) return toast('基準價無效',true); if(hm==='reset'&&$('nf_cf').value!=='歸零') return toast('選擇 B 需輸入「歸零」確認',true);
-  if(!confirm('確定建立新週期？舊週期將標記為已結束'+(hm==='reset'?'，並清除舊週期的交易紀錄（無法復原）':'')+'。')) return;
+  if(!ask('確定建立新週期？舊週期將標記為已結束'+(hm==='reset'?'，並清除舊週期的交易紀錄（無法復原）':'')+'。')) return;
   if(await act(d=>rbFinalize(d,rb.id,{newBase:b,drops:cyc.drops||DEFAULT_DROPS,portionsTotal:pt,portionsAvail:pa,history:hm,date:todayStr()}))){ toast('新週期已建立'); page='floors'; render(); }
 }
 function rbHistoryHtml(){
@@ -817,7 +879,8 @@ function rbHistoryHtml(){
   try{ if(!window.indexedDB) throw new Error('此瀏覽器不支援 IndexedDB'); DB=await openDB(); S=await loadState(); }
   catch(e){ $('view').innerHTML='<div class="card"><div class="warnbox">無法使用 IndexedDB：'+esc(e.message)+'<br>若以隱私瀏覽或直接開啟本機檔案，可能被限制，請改用一般視窗或放到固定網址。</div></div>'; return; }
   render();
-  if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(()=>{});
+  if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{});
+  try{ if(sessionStorage.getItem('inv.updated')){ sessionStorage.removeItem('inv.updated'); toast('已更新，目前版本 '+APP_VERSION); } }catch(e){}
 })();
 
 </script>
