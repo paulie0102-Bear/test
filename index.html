@@ -90,6 +90,14 @@ summary::-webkit-details-marker{display:none}
 /* 金額隱私：未聚焦的金額輸入框以圓點顯示 */
 body.priv input.money:not(:focus):not(:placeholder-shown){color:transparent;-webkit-text-fill-color:transparent;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='8' fill='%23808a99'%3E%3Ccircle cx='4' cy='4' r='3'/%3E%3Ccircle cx='15' cy='4' r='3'/%3E%3Ccircle cx='26' cy='4' r='3'/%3E%3Ccircle cx='37' cy='4' r='3'/%3E%3Ccircle cx='48' cy='4' r='3'/%3E%3Ccircle cx='59' cy='4' r='3'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:10px center}
 body.priv .pl{color:inherit}
+button.floor{width:100%;text-align:left;font:inherit;color:inherit;border:2px solid transparent;cursor:pointer}
+.floor .fp{font-size:17px;font-weight:750;line-height:1.3}.floor .fp small{font-weight:600;font-size:13px;color:var(--mut)}
+.floor.trig:not(.cur){border-color:var(--bd)}
+.info{border:0;background:var(--soft);color:var(--pri);width:20px;height:20px;border-radius:50%;font-size:12px;font-weight:700;line-height:20px;padding:0;margin-left:4px;vertical-align:middle}
+.badge.pri{background:var(--prisoft);color:var(--pri)}.badge.ok{background:rgba(31,138,82,.15);color:var(--buy)}.badge.warn{background:var(--warnbg);color:var(--warn)}
+.next{background:var(--prisoft);border-radius:12px;padding:10px 12px;margin:8px 0}.next b{font-size:18px}
+.next.hit{background:var(--warnbg);color:var(--warn)}
+.todo{margin:6px 0;padding-left:2px}
 </style>
 </head>
 <body>
@@ -102,7 +110,7 @@ body.priv .pl{color:inherit}
 <script>
 // ===== ENGINE START =====
 // 金額與價格一律以「分」(整數) 計算，股數為整數。
-const APP_VERSION = 'v2.0.0';
+const APP_VERSION = 'v2.2.0';
 const SCHEMA = 3, DB_NAME = 'InvestmentStrategyDB', DB_VERSION = 2, MAX_ACTIVE = 5;
 const DATA_STORES = ['Settings','Assets','Stocks','TierStates','Cycles','Transactions','CashFlows','PriceHistory','Rebalances'];
 const todayStr = () => { const d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); };
@@ -110,6 +118,7 @@ const uid = () => (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.
 const clone = o => JSON.parse(JSON.stringify(o));
 const isInt0 = n => Number.isInteger(n) && n >= 0;
 const must = (cond, msg) => { if (!cond) throw new Error(msg); };
+const mkr = v => '\u2063'+v+'\u2064';   // 標記「需要遮蔽的數字」，畫面層依隱私開關處理
 
 const defFees = () => ({ buyRate:0.001425, sellRate:0.001425, discount:0.6, minFeeWhole:20, minFeeOdd:1 });
 const defTax = code => String(code).startsWith('00') ? 0.001 : 0.003;   // 僅為預設值，可逐檔修改
@@ -215,7 +224,7 @@ function reconcile(floors, total, sink) {
 }
 
 // ---- 股票管理 ----
-const checkRoom = S => must(activeStocks(S).length < MAX_ACTIVE, '最多同時啟用 '+MAX_ACTIVE+' 支股票，請先封存一支');
+const checkRoom = S => {};   // 股票數量不設上限
 function recordPrice(S, st, price, date) {
   st.price = price; st.priceTs = Date.now(); st.priceDate = date || todayStr();
   S.ph.push({ id:uid(), stockId:st.id, symbol:st.code, price, date:st.priceDate, ts:st.priceTs });
@@ -249,6 +258,11 @@ function moveStock(S, id, dir) {
   const i = peers.indexOf(st), other = peers[i+dir]; if (!other) return;
   const t = st.order; st.order = other.order; other.order = t;
 }
+// 一次更新多支股價：只更新有輸入的，其餘股價與更新日期完全不動
+function setPrices(S, map) {
+  const ids = Object.keys(map).filter(id => map[id] != null); must(ids.length, '沒有輸入任何新股價');
+  ids.forEach(id => { must(map[id] > 0, '股價必須大於 0'); recordPrice(S, getStock(S,id), map[id]); });
+}
 function setPrice(S, id, price) { must(price > 0, '股價必須大於 0'); recordPrice(S, getStock(S,id), price); }
 function setElevator(S, id, draft) { const st = getStock(S,id); Object.assign(st, cleanElev(draft)); st.shares = sumSh(st.floors); if (!st.shares) st.avgCost = null; }
 function setHoldings(S, id, total, floorShares, sink) {
@@ -265,6 +279,35 @@ function calcAvg(S, id) {
     else { sh -= t.shares; if (sh <= 0) { sh = 0; avg = 0; } }
   }
   return sh > 0 && sh === getStock(S,id).shares ? avg : null;
+}
+
+// ---- 電梯顯示資訊：設定價格、觸發、下一個買進價 ----
+// 設定價格＝該層價格區間的下緣；股價 ≤ 設定價格（含等於）視為觸發；最低層沒有設定價格。
+function elevInfo(st) {
+  const z = zones(st), n = st.floors.length, price = st.price, ready = elevReady(st), cur = floorIndex(st, price);
+  const rows = z.map((x,i) => {
+    const th = i < n-1 ? st.thresholds[i] : null, p = th && ready ? thPrice(st, th) : null;
+    return { i, floor:x.floor, lo:x.lo, hi:x.hi, price:p, custom: !!th && (st.mode === 'fixed' || th.price != null),
+      pct: p != null && st.basePrice > 0 ? Math.round((1 - p/st.basePrice)*10000)/100 : null,
+      held: x.floor.shares > 0, triggered: p != null && price > 0 && price <= p };
+  });
+  // 下一個向下門檻＝目前所在樓層的下緣；最底層沒有。僅供參考，不是待辦事項。
+  let state = !(price > 0) ? 'noprice' : !ready ? 'noelev' : cur === n-1 ? 'bottom' : 'ok', next = state === 'ok' ? rows[cur] : null;
+  return { rows, cur, ready, state, next, dist: next ? price - next.price : null, need: next ? (price - next.price)/price*100 : null };
+}
+function floorPriceErr(st, i, price) {
+  const e = elevOf(st), n = e.thresholds.length; if (!(price > 0)) return '價格必須大於 0';
+  const hi = i > 0 ? thPrice(e, e.thresholds[i-1]) : Infinity, lo = i < n-1 ? thPrice(e, e.thresholds[i+1]) : 0;
+  if (price >= hi) return '價格必須低於上一層的設定價格（'+(hi/100).toFixed(2)+' 元），否則樓層順序會錯亂';
+  if (price <= lo) return '價格必須高於下一層的設定價格（'+(lo/100).toFixed(2)+' 元），否則價格區間會重疊';
+  return '';
+}
+// 只改單一樓層的價格；price=null 代表恢復系統計算（百分比模式）
+function setFloorPrice(S, id, i, price) {
+  const st = getStock(S,id), e = elevOf(st), t = e.thresholds[i]; must(t, '最低層沒有設定價格');
+  if (price == null) { must(e.mode === 'pct', '固定價格模式沒有系統計算'); t.price = null; must(!floorPriceErr({...e}, i, thPrice(e,t)), '恢復後價格會與其他樓層衝突，請先調整相鄰樓層'); }
+  else { const err = floorPriceErr(st, i, price); must(!err, err); t.price = price; }
+  Object.assign(st, cleanElev(e));
 }
 
 // ---- 現金、份數、目標 ----
@@ -305,7 +348,7 @@ function applyTrade(S, t, opt) {
   const cashChange = t.cashChange != null ? t.cashChange : buy ? -(amount + t.fee + t.other) : amount - t.fee - t.other;
   must(Number.isInteger(cashChange) && (buy ? cashChange <= 0 : true), '現金變化金額無效');
   must(S.set.cash + cashChange >= 0, '現金不足');
-  if (!buy) must(t.shares <= floor.shares, '賣出股數超過 '+floor.name+' 的持股（'+floor.shares+' 股）');
+  if (!buy) must(t.shares <= floor.shares, '賣出股數超過 '+floor.name+' 的持股（'+mkr(floor.shares)+' 股）');
   const avgBefore = st.avgCost;
   if (buy) {
     if (st.shares === 0) st.avgCost = -cashChange/t.shares;
@@ -372,7 +415,7 @@ function rbPreview(S, r) {
   let cash = S.set.cash, liqCost = 0, buyCost = 0; const rows = [], errs = [];
   for (const st of activeStocks(S)) {
     const l = r.liq[st.id] || blankLeg(), b = r.buy[st.id] || blankLeg(), sell = legCalc(S,st,'sell',l), buy = legCalc(S,st,'buy',b);
-    if (l.shares > st.shares) errs.push(st.code+' 清算股數超過目前持股（'+st.shares+' 股）');
+    if (l.shares > st.shares) errs.push(st.code+' 清算股數超過目前持股（'+mkr(st.shares)+' 股）');
     if (l.shares > 0 && !(l.price > 0)) errs.push(st.code+' 缺少清算成交價');
     if (b.shares > 0 && !(b.price > 0)) errs.push(st.code+' 缺少買進成交價');
     const remain = Math.max(0, st.shares - l.shares), final = remain + b.shares;
@@ -434,7 +477,6 @@ function checkConsistency(S) {
     if (s.floors.some(f => !isInt0(f.shares))) return s.code+' 樓層股數無效';
     if (sumSh(s.floors) !== s.shares) return s.code+' 樓層合計與持股不一致';
   }
-  if (activeStocks(S).length > MAX_ACTIVE) return '啟用股票超過 '+MAX_ACTIVE+' 支';
   if (!isInt0(S.set.cash)) return '現金不可為負';
   if (!isInt0(S.set.portions.total) || !isInt0(S.set.portions.avail)) return '現金份數無效';
   return null;
@@ -640,6 +682,16 @@ const sg = c => c == null ? '—' : M((c > 0 ? '+' : '')+nf(Math.round(c)));
 const avgTxt = c => c == null ? '未設定' : M(nf(c));
 const px = c => c > 0 ? nf(c) : '—';                    // 市場價格（公開資訊，不遮蔽）
 const fn = n => Number(n).toLocaleString('zh-TW');
+const shM = n => M(fn(n));                                         // 股數屬於財產資訊，一律遮蔽
+const MK = /\u2063([^\u2064]*)\u2064/g;
+const mtxt = s => String(s).replace(MK, (_, v) => M(v));           // 含標記的訊息 → 遮蔽用 HTML
+const txtMask = s => hideMoney ? String(s).replace(MK, MASK) : String(s).replace(/[\u2063\u2064]/g, '');
+const opt = (v, raw, sel) => '<option value="'+esc(v)+'"'+(sel?' selected':'')+' data-raw="'+esc(raw)+'">'+esc(txtMask(raw))+'</option>';
+const shin = (id, v, attr) => '<input id="'+id+'" type="number" inputmode="numeric" min="0" step="1" class="money" placeholder=" " value="'+v+'" '+(attr||'')+'>';
+const TIPS = { base:['基準價格','作為計算各樓層價格的參考價格。'], trig:['觸發價格（設定價格）','股價跌到這個價格（含等於）時，表示到了該層，可以依你的策略自行決定是否買進。App 不會自動下單。'],
+  port:['剩餘現金份數','還有多少份預留資金可以分批買進。每買進一筆用掉 1 份，每賣出一筆加回 1 份。'], zone:['價格區間','用來判斷目前股價在哪一層，不等於實際買進價格。'] };
+const ii = k => '<button class="info" onclick="tip(\''+k+'\')" aria-label="說明">ⓘ</button>';
+function tip(k) { $('asksheet').innerHTML = '<h3>'+TIPS[k][0]+'</h3><p>'+TIPS[k][1]+'</p><div class="btns"><button class="btn" onclick="askEnd(true)">知道了</button></div>'; $('ask').classList.add('show'); askDone = null; }
 const pct = v => v.toFixed(1)+'%';
 const cls = v => v > 0 ? 'pos pl' : v < 0 ? 'neg pl' : 'pl';
 const kv = (l, v, c) => '<div class="kv"><span>'+l+'</span><b class="num '+(c||'')+'">'+v+'</b></div>';
@@ -650,7 +702,7 @@ const numI = id => { const v = val(id); return v === '' ? 0 : Number(v); };
 const numF = v => v === '' ? NaN : Number(v);
 const inC = c => c == null || !(c === c) ? '' : String(Math.round(c)/100);   // 分 → 輸入框
 const num = (id, v, attr) => '<input id="'+id+'" type="number" inputmode="decimal" step="any" value="'+v+'" '+(attr||'')+'>';
-const money = (id, v, attr) => num(id, v, 'class="money" placeholder=" " '+(attr||''));
+const money = (id, v, attr) => num(id, v, 'class="money" '+(/placeholder=/.test(attr||'') ? '' : 'placeholder=" " ')+(attr||''));
 const int = (id, v, attr) => '<input id="'+id+'" type="number" inputmode="numeric" min="0" step="1" value="'+v+'" '+(attr||'')+'>';
 const fmtTime = ts => { if (!(ts > 0)) return '尚未輸入'; const d = new Date(ts); return (d.getMonth()+1)+'/'+d.getDate()+' '+p2(d.getHours())+':'+p2(d.getMinutes()); };
 const stName = st => esc(st.code)+(st.name ? ' <span class="mut small">'+esc(st.name)+'</span>' : '');
@@ -658,15 +710,16 @@ const COLORS = ['#4f7cff','#8e5cf0','#e08a00','#d1497f','#0e9aa7'], CASHC = '#2e
 const noTag = s => String(s).replace(/<[^>]*>/g,'');
 
 let toastT;
-function toast(m, err) { const t = $('toast'); t.textContent = m; t.className = err ? 'err' : ''; t.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => t.style.display = 'none', err ? 4500 : 2200); }
+function toast(m, err) { const t = $('toast'); t.textContent = txtMask(m); t.className = err ? 'err' : ''; t.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => t.style.display = 'none', err ? 4500 : 2200); }
 const eyeSvg = () => '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">'+(hideMoney ? '<path d="M3 9c5 7 13 7 18 0M6 13l-2 3M12 14v4M18 13l2 3"/>' : '<path d="M2 12c5-8 15-8 20 0-5 8-15 8-20 0z"/><circle cx="12" cy="12" r="3"/>')+'</svg>';
 const eyeBtn = () => '<button class="ic eye" onclick="togglePriv()" aria-label="'+(hideMoney?'顯示金額':'隱藏金額')+'">'+eyeSvg()+'</button>';
 function paintPriv() {
   document.body.classList.toggle('priv', hideMoney);
   document.querySelectorAll('.m').forEach(e => e.textContent = hideMoney ? MASK : e.dataset.v);
+  document.querySelectorAll('option[data-raw]').forEach(o => o.textContent = txtMask(o.dataset.raw));
   document.querySelectorAll('.eye').forEach(b => { b.innerHTML = eyeSvg(); b.setAttribute('aria-label', hideMoney?'顯示金額':'隱藏金額'); });
 }
-function savePriv() { try { localStorage.setItem('inv.privRemember', rememberPriv?'1':'0'); localStorage.setItem('inv.privHidden', hideMoney?'1':'0'); } catch (e) {} }
+function savePriv() {  try { localStorage.setItem('inv.privRemember', rememberPriv?'1':'0'); localStorage.setItem('inv.privHidden', hideMoney?'1':'0'); } catch (e) {} }
 function togglePriv() { hideMoney = !hideMoney; savePriv(); paintPriv(); }
 
 function openModal(title, html) {
@@ -708,23 +761,41 @@ function render() {
 const rbBanner = () => draftRb(S) && page !== 'rb' ? '<div class="warn">有一筆再平衡尚未完成（第 '+draftRb(S).step+' 步），目前資產尚未變動。<br><button class="btn sm" onclick="go(\'rb\')">繼續再平衡</button></div>' : '';
 
 // ============ 首頁 ============
+const rangeTxt = r => r.lo === 0 ? '低於 '+nf(r.hi)+' 元' : r.hi === Infinity ? nf(r.lo)+' 元以上' : nf(r.lo)+'～'+nf(r.hi)+' 元';
+// 目前樓層與下一個向下門檻（純資訊，不產生待辦）
+function nextBox(st) {
+  const f = elevInfo(st);
+  if (f.state === 'noprice') return '<div class="next">尚未輸入股價</div>';
+  if (f.state === 'noelev') return '<div class="next">電梯價格門檻尚未設定完整</div>';
+  const cur = f.rows[f.cur];
+  let h = '<div class="mut small">目前在 <b>'+esc(cur.floor.name)+'</b>（價格區間 '+rangeTxt(cur)+'）'+ii('zone')+'</div>';
+  h += f.state === 'bottom' ? '<div class="next"><b>已在最底層</b>，沒有更低的門檻</div>'
+    : '<div class="next">下一個門檻 <b>'+px(f.next.price)+' 元</b>'+ii('trig')+'<br><span class="small">尚有 '+nf(f.dist)+' 元・距離門檻 '+f.need.toFixed(2)+'%</span></div>';
+  return h;
+}
+const staleStocks = () => activeStocks(S).filter(s => !(s.price > 0) || s.priceDate !== todayStr());
 function pageHome() {
-  const h = S.set.home, list = activeStocks(S); let out = rbBanner();
+  const h = S.set.home, list = activeStocks(S), m = summarize(S); let out = rbBanner();
   if (S.set.notice) out += '<div class="warn">'+esc(S.set.notice)+'<br><button class="btn sm s" onclick="act(d=>{d.set.notice=\'\'})">知道了</button></div>';
   const ref = S.set.backupAt || S.set.setupAt;
   if (hasData(S) && ref && Date.now()-ref > (S.set.backupAt?14:3)*864e5) out += '<div class="warn">'+(S.set.backupAt?'超過 14 天沒有備份了。':'你還沒有備份過資料。')+'<br><button class="btn sm" onclick="exportJSON()">立即備份</button></div>';
-  if (!list.length) {
-    out += '<div class="card"><h3>開始使用</h3><p class="mut small">兩個步驟就能開始，之後都能隨時修改。</p><button class="btn w" onclick="openStockForm()">① 新增第一支股票</button><div class="btns"><button class="btn s" onclick="openCash()">② 設定現金與份數</button></div></div>'+
-      (hasData(S)?'':'<button class="link" onclick="go(\'set\')">已經有備份檔？到設定還原</button>');
-  } else if (h.stocks) {
-    out += list.map(st => '<div class="card stk"><button class="main" onclick="openElevPage(\''+st.id+'\')">'+
-      (h.label !== 'name' || !st.name ? '<b>'+esc(st.code)+'</b>' : '<b>'+esc(st.name)+'</b>')+(h.label === 'both' && st.name ? '<div class="mut small">'+esc(st.name)+'</div>' : '')+'</button>'+
-      (h.price ? '<button class="price" onclick="openPrice(\''+st.id+'\')"><b class="num">'+px(st.price)+'</b><small>'+(st.price?fmtTime(st.priceTs):'點此輸入')+' ✎</small></button>' : '')+
-      '<button class="link" style="padding:14px 14px 14px 6px;font-size:20px" onclick="openStockForm(\''+st.id+'\')" aria-label="修改 '+esc(st.code)+'">⋯</button></div>').join('');
-  }
-  out += '<div class="menu">'+h.menu.map(k => '<button class="'+(k==='trade'?'hot':'')+'" onclick="'+(k==='trade'?'openTrade()':'go(\''+k+'\')')+'"><i>'+MENU[k][0]+'</i>'+MENU[k][1]+'</button>').join('')+'</div>';
-  return out;
+  if (!list.length) return out+'<div class="card"><h3>開始使用</h3><p class="mut small">兩個步驟就能開始，之後都能隨時修改。</p><button class="btn w" onclick="openStockForm()">① 新增第一支股票</button><div class="btns"><button class="btn s" onclick="openCash()">② 設定現金與份數</button></div></div>'+
+    (hasData(S)?'':'<button class="link" onclick="go(\'set\')">已經有備份檔？到設定還原</button>')+menuHtml();
+  out += '<div class="card"><div class="mut small">總資產</div><div class="hero num">'+fm(m.total)+'</div>'+
+    '<div class="bar"><i style="width:'+m.cashPct+'%;background:'+CASHC+'"></i>'+m.items.map((x,i) => '<i style="width:'+x.pct+'%;background:'+COLORS[i%5]+'"></i>').join('')+'</div>'+
+    '<div class="small mut"><span class="dot" style="background:'+CASHC+'"></span>現金 '+pct(m.cashPct)+m.items.map((x,i) => '　<span class="dot" style="background:'+COLORS[i%5]+'"></span>'+esc(x.st.code)+' '+pct(x.pct)).join('')+'</div>'+
+    kv('剩餘現金份數'+ii('port'), S.set.portions.avail+' / '+S.set.portions.total+' 份')+'</div>';
+  const old = staleStocks();
+  out += old.length ? '<div class="warn"><b>先確認股價</b><br>'+old.map(s => esc(s.code)+(s.price>0?'（最後更新 '+esc(s.priceDate||'日期不明')+'）':'（尚未輸入）')).join('、')+' 不是今天的股價。<br><button class="btn sm" onclick="openPriceAll()">更新全部股價</button></div>' : '<div class="note" style="margin:0 4px 8px">✓ 今天的股價都已更新</div>';
+  out += h.stocks ? list.map(st => '<div class="card">'+
+      '<div class="row"><button class="grow" style="border:0;background:none;text-align:left;padding:0" onclick="openElevPage(\''+st.id+'\')">'+
+      (h.label !== 'name' || !st.name ? '<b style="font-size:18px">'+esc(st.code)+'</b>' : '<b style="font-size:18px">'+esc(st.name)+'</b>')+(h.label === 'both' && st.name ? '<div class="mut small">'+esc(st.name)+'</div>' : '')+'</button>'+
+      (h.price ? '<button style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:22px">'+px(st.price)+'</b><div class="mut" style="font-size:11px">'+(st.price?fmtTime(st.priceTs):'點此輸入')+' ✎</div></button>' : '')+
+      '<button class="link" style="font-size:20px" onclick="openStockForm(\''+st.id+'\')" aria-label="修改 '+esc(st.code)+'">⋯</button></div>'+nextBox(st)+'</div>').join('') : '';
+  out += old.length ? '' : '<button class="btn s w" style="margin-bottom:4px" onclick="openPriceAll()">更新全部股價</button>';
+  return out+menuHtml();
 }
+const menuHtml = () => '<div class="menu">'+S.set.home.menu.map(k => '<button class="'+(k==='trade'?'hot':'')+'" onclick="'+(k==='trade'?'openTrade()':'go(\''+k+'\')')+'"><i>'+MENU[k][0]+'</i>'+MENU[k][1]+'</button>').join('')+'</div>';
 
 // ============ 股價 ============
 function openPrice(id) {
@@ -737,27 +808,55 @@ async function savePrice(id, input) {
   if (await act(d => setPrice(d,id,v))) { closeModal(); toast('股價已更新'); }
 }
 
+function openPriceAll() {
+  const list = activeStocks(S); if (!list.length) return toast('請先新增股票');
+  openModal('更新全部股價', list.map(st => { const stale = st.price > 0 && st.priceDate !== todayStr();
+    return '<div class="card" style="box-shadow:none;background:var(--soft);padding:12px"><div class="row between"><b>'+stName(st)+'</b><span class="small mut">'+(st.price>0?px(st.price)+' 元・'+esc(st.priceDate||''):'尚未輸入')+'</span></div>'+
+      (!(st.price>0)?'<span class="badge warn">缺少股價</span>':stale?'<span class="badge warn">不是今天的價格</span>':'<span class="badge ok">今天已更新</span>')+
+      '<label style="margin:6px 0 0">新股價（元，留空＝不更新）'+num('pa_'+st.id, '', 'placeholder="'+(st.price>0?px(st.price):'請輸入')+'"')+'</label></div>'; }).join('')+
+    '<button class="btn w" onclick="savePriceAll()">儲存已輸入的股價</button><div class="note">留空的股票會保留原本的股價與更新日期，不會變成 0，也不會被當成最新報價。</div>');
+}
+async function savePriceAll() {
+  const map = {}; for (const st of activeStocks(S)) { const v = val('pa_'+st.id); if (v === '') continue; const c = numC('pa_'+st.id); if (!(c > 0)) return toast(st.code+' 的股價必須大於 0', true); map[st.id] = c; }
+  if (!Object.keys(map).length) return toast('還沒有輸入任何新股價', true);
+  if (await act(d => setPrices(d, map))) { closeModal(); toast('已更新 '+Object.keys(map).length+' 支股價'); }
+}
+let FP = null;
+function openFloorPrice(id, i) {
+  const st = getStock(S,id), r = elevInfo(st).rows[i];
+  if (r.price == null) return toast('最低層沒有設定價格：股價低於上一層的設定價格，就是在這一層');
+  FP = { id, i };
+  openModal(esc(r.floor.name)+' 設定價格', kv('目前設定價格', px(r.price)+' 元 <span class="badge '+(r.custom?'pri':'')+'">'+(r.custom?'自訂價格':'系統計算')+'</span>')+kv('價格區間', rangeTxt(r))+
+    '<label style="margin-top:10px">新的設定價格（元）'+num('fp_v', inC(r.price), 'oninput="fpLive()"')+'</label><div id="fp_w"></div>'+
+    '<div class="btns"><button class="btn s" onclick="closeModal()">取消</button><button class="btn" id="fp_ok" onclick="saveFloorPrice()">確認</button></div>'+
+    (r.custom && st.mode === 'pct' ? '<div class="btns"><button class="btn s" onclick="saveFloorPrice(true)">恢復系統計算（依基準價與跌幅）</button></div>' : '')+
+    '<div class="note">只會修改這一層的價格，其他樓層不受影響。</div>'); fpLive();
+}
+function fpLive() { const st = getStock(S, FP.id), c = numC('fp_v'), err = floorPriceErr(st, FP.i, c); $('fp_w').innerHTML = err ? '<div class="warn">⚠ '+esc(err)+'</div>' : ''; $('fp_ok').disabled = !!err; }
+async function saveFloorPrice(auto) {
+  const c = auto ? null : numC('fp_v'); if (!auto) { const err = floorPriceErr(getStock(S, FP.id), FP.i, c); if (err) return toast(err, true); }
+  if (await act(d => setFloorPrice(d, FP.id, FP.i, c))) { closeModal(); toast(auto ? '已恢復系統計算' : '價格已更新'); }
+}
+
 // ============ 股票管理 ============
 function pageStocks() {
   const on = activeStocks(S), off = archivedStocks(S);
-  const row = (st, i, n) => '<div class="card"><div class="row"><div class="grow"><b style="font-size:17px">'+stName(st)+'</b><div class="mut small num">股價 '+px(st.price)+'・'+fn(st.shares)+' 股</div></div>'+
+  const row = (st, i, n) => '<div class="card"><div class="row"><div class="grow"><b style="font-size:17px">'+stName(st)+'</b><div class="mut small num">股價 '+px(st.price)+'・'+shM(st.shares)+' 股</div></div>'+
     '<button class="btn sm s" '+(i?'':'disabled')+' onclick="act(d=>moveStock(d,\''+st.id+'\',-1))" aria-label="上移">▲</button><button class="btn sm s" '+(i<n-1?'':'disabled')+' onclick="act(d=>moveStock(d,\''+st.id+'\',1))" aria-label="下移">▼</button></div>'+
     '<div class="btns"><button class="btn sm s" onclick="openStockForm(\''+st.id+'\')">修改</button>'+
     (st.status === 'active' ? '<button class="btn sm s" onclick="openElevPage(\''+st.id+'\')">電梯</button><button class="btn sm s" onclick="doArchive(\''+st.id+'\')">封存</button>' : '<button class="btn sm s" onclick="doRestore(\''+st.id+'\')">重新啟用</button>')+
     (canRemove(S,st.id) ? '<button class="btn sm s" onclick="doRemove(\''+st.id+'\')">刪除</button>' : '')+'</div></div>';
-  return rbBanner()+'<button class="btn w" style="margin-bottom:12px" onclick="openStockForm()" '+(on.length>=MAX_ACTIVE?'disabled':'')+'>＋ 新增股票（'+on.length+' / '+MAX_ACTIVE+'）</button>'+
-    (on.length >= MAX_ACTIVE ? '<div class="note">已達 5 支上限，封存一支後即可新增。</div>' : '')+on.map((s,i) => row(s,i,on.length)).join('')+
+  return rbBanner()+'<button class="btn w" style="margin-bottom:12px" onclick="openStockForm()">＋ 新增股票（目前啟用 '+on.length+' 支）</button>'+on.map((s,i) => row(s,i,on.length)).join('')+
     (off.length ? '<h4>已封存（不計入資產，紀錄與設定保留）</h4>'+off.map((s,i) => row(s,i,off.length)).join('') : '');
 }
 function openStockForm(id) {
   const st = id ? getStock(S,id) : null;
-  if (!st && activeStocks(S).length >= MAX_ACTIVE) return toast('最多啟用 5 支股票，請先封存一支', true);
   openModal(st ? '修改股票' : '新增股票',
     '<div class="g2"><label>股票代號<input id="sf_code" value="'+esc(st ? st.code : '0050')+'" autocapitalize="characters"></label><label>股票名稱（選填）<input id="sf_name" value="'+esc(st ? st.name : '')+'"></label></div>'+
     (st ? '<label>賣出交易稅率（%）'+num('sf_tax', +(st.taxRate*100).toFixed(4))+'</label><button class="btn w" onclick="saveStock(\''+id+'\')">儲存</button>'+
       '<div class="btns">'+(st.status==='active'?'<button class="btn s" onclick="openElevPage(\''+id+'\')">股價電梯</button><button class="btn s" onclick="openHold(\''+id+'\')">持股</button><button class="btn s" onclick="openAvg(\''+id+'\')">平均成本</button><button class="btn s" onclick="doArchive(\''+id+'\')">封存</button>':'')+
       (canRemove(S,id)?'<button class="btn s" onclick="doRemove(\''+id+'\')">刪除</button>':'')+'</div>'
-    : '<label>目前股價（元）'+num('sf_price','')+'</label><div class="g2"><label>目前持股（股，沒有就留空）'+int('sf_sh','')+'</label><label>平均成本（選填）'+money('sf_avg','')+'</label></div>'+
+    : '<label>目前股價（元）'+num('sf_price','')+'</label><div class="g2"><label>目前持股（股，沒有就留空）'+shin('sf_sh','')+'</label><label>平均成本（選填）'+money('sf_avg','')+'</label></div>'+
       '<label>基準價（留空＝用目前股價）'+num('sf_base','')+'</label><button class="btn w" onclick="saveStock()">新增</button><div class="note">已經持有的股票請直接填在這裡，不會產生交易紀錄。電梯預設 5 層（跌幅 10／20／30／40%），可再修改。</div>'));
 }
 async function saveStock(id) {
@@ -773,7 +872,7 @@ async function saveStock(id) {
 }
 async function doArchive(id) {
   const st = getStock(S,id);
-  if (!await ask('<b>封存 '+esc(st.code)+'？</b><p class="small">紀錄與電梯設定會保留，隨時可重新啟用。'+(st.shares ? '<br>目前仍有 '+fn(st.shares)+' 股，封存後市值<b>不會</b>計入總資產。' : '')+'</p>', '封存')) return;
+  if (!await ask('<b>封存 '+esc(st.code)+'？</b><p class="small">紀錄與電梯設定會保留，隨時可重新啟用。'+(st.shares ? '<br>目前仍有 '+shM(st.shares)+' 股，封存後市值<b>不會</b>計入總資產。' : '')+'</p>', '封存')) return;
   if (await act(d => setStatus(d,id,'archived'))) { closeModal(); toast('已封存'+(S.set.cashTarget != null ? '，記得檢查目標配置' : '')); }
 }
 async function doRestore(id) { if (await act(d => setStatus(d,id,'active'))) toast('已重新啟用'+(S.set.cashTarget != null ? '，記得檢查目標配置' : '')); }
@@ -785,8 +884,8 @@ async function doRemove(id) {
 function openHold(id) {
   const st = getStock(S,id), cur = Math.max(0, floorIndex(st, st.price));
   openModal(esc(st.code)+' 持股分配',
-    '<label>實際持股（股）'+int('hd_total', st.shares, 'oninput="holdSum()"')+'</label>'+
-    st.floors.map((f,i) => '<div class="row" style="margin-bottom:8px"><b style="min-width:52px">'+esc(f.name)+'</b><div class="grow">'+int('hd_'+i, f.shares, 'style="margin:0" oninput="holdSum()"')+'</div><button class="btn sm s" onclick="holdFill('+i+')">補差額</button></div>').join('')+
+    '<label>實際持股（股）'+shin('hd_total', st.shares, 'oninput="holdSum()"')+'</label>'+
+    st.floors.map((f,i) => '<div class="row" style="margin-bottom:8px"><b style="min-width:52px">'+esc(f.name)+'</b><div class="grow">'+shin('hd_'+i, f.shares, 'style="margin:0" oninput="holdSum()"')+'</div><button class="btn sm s" onclick="holdFill('+i+')">補差額</button></div>').join('')+
     '<div id="hd_info" class="note"></div><label id="hd_sinkw">差額放到／扣自哪一層<select id="hd_sink">'+st.floors.map((f,i) => '<option value="'+i+'"'+(i===cur?' selected':'')+'>'+esc(f.name)+'</option>').join('')+'</select></label>'+
     '<button class="btn w" onclick="saveHold(\''+id+'\')">儲存</button><div class="note">只修正目前狀態，不產生交易紀錄，也不動現金與份數。</div>');
   holdSum();
@@ -794,13 +893,14 @@ function openHold(id) {
 const holdFloors = () => [...document.querySelectorAll('[id^="hd_"]')].filter(e => /^hd_\d+$/.test(e.id)).map(e => Number(e.value||0));
 function holdSum() {
   const diff = numI('hd_total') - holdFloors().reduce((a,b) => a+b,0);
-  $('hd_info').innerHTML = diff === 0 ? '✓ 各樓層合計與實際持股一致' : '<b>'+(diff>0?'還有 '+fn(diff)+' 股未分配':'樓層多出 '+fn(-diff)+' 股')+'</b>，儲存時會自動調整下面選的樓層。';
+  $('hd_info').innerHTML = diff === 0 ? '✓ 各樓層合計與實際持股一致' : '<b>'+(diff>0?'還有 '+shM(diff)+' 股未分配':'樓層多出 '+shM(-diff)+' 股')+'</b>，儲存時會自動調整下面選的樓層。';
   $('hd_sinkw').style.display = diff ? 'block' : 'none';
 }
 function holdFill(i) {
   const others = holdFloors().reduce((a,b,j) => j === i ? a : a+b, 0); $('hd_'+i).value = Math.max(0, numI('hd_total') - others); holdSum();
 }
 async function saveHold(id) {
+  if (!await ask('<b>修正持股</b><p class="small">這是資料修正，不是買賣：不會產生交易紀錄，也不會動現金與份數。確定修改？</p>', '確定修改')) return;
   if (await act(d => setHoldings(d, id, numI('hd_total'), holdFloors(), Number(val('hd_sink'))))) { closeModal(); toast('持股已更新'); }
 }
 function openAvg(id) {
@@ -827,6 +927,7 @@ function openCash() {
 async function saveCash() {
   const c = numC('cs_cash'), pp = val('cs_pp') === '' ? null : numC('cs_pp');
   if (pp != null && !(pp >= 0)) return toast('每份金額無效', true);
+  if (!await ask('<b>修正現金／份數</b><p class="small">這是資料修正，不是入金或提領，不會留下資金紀錄。確定修改？</p>', '確定修改')) return;
   if (val('cs_total') === '' || val('cs_avail') === '') return toast('請輸入份數', true);
   if (await act(d => { setCash(d,c); setPortions(d, numI('cs_total'), numI('cs_avail')); d.set.ppManual = pp; if (!d.set.setupAt) d.set.setupAt = Date.now(); })) { closeModal(); toast('已更新'); }
 }
@@ -871,8 +972,8 @@ function drawTrade() {
   openModal('買進／賣出',
     '<div class="chips">'+activeStocks(S).map(s => '<button class="chip'+(s.id===st.id?' on':'')+'" onclick="tfPick(\''+s.id+'\')">'+esc(s.code)+'</button>').join('')+'</div>'+
     '<div class="seg"><button class="'+(buy?'on buy':'')+'" onclick="tfSide(\'buy\')">買進</button><button class="'+(buy?'':'on sell')+'" onclick="tfSide(\'sell\')">賣出</button></div>'+
-    '<label>樓層<select id="tf_floor" onchange="tfCalc()">'+st.floors.map((f,i) => '<option value="'+f.id+'"'+(i===def?' selected':'')+'>'+esc(f.name)+'・持 '+fn(f.shares)+' 股'+(i===cur?'（目前價位）':'')+'</option>').join('')+'</select></label>'+
-    '<div class="g2"><label>成交價格'+num('tf_price', inC(st.price||NaN), 'oninput="tfCalc()"')+'</label><label>成交股數'+int('tf_shares','', 'oninput="tfCalc()"')+'</label></div>'+
+    '<label>樓層<select id="tf_floor" onchange="tfCalc()">'+st.floors.map((f,i) => opt(f.id, f.name+'・持 '+mkr(fn(f.shares))+' 股'+(i===cur?'（目前價位）':''), i===def)).join('')+'</select></label>'+
+    '<div class="g2"><label>成交價格'+num('tf_price', inC(st.price||NaN), 'oninput="tfCalc()"')+'</label><label>成交股數'+shin('tf_shares','', 'oninput="tfCalc()"')+'</label></div>'+
     '<div class="g2"><label>手續費（元）'+money('tf_fee','', 'oninput="this.dataset.m=1;tfCalc()"')+'</label><label>'+(buy?'其他成本（元）':'交易稅及其他（元）')+money('tf_oth','', 'oninput="this.dataset.m=1;tfCalc()"')+'</label></div>'+
     '<label>'+(buy?'實際扣款（元）':'實際入帳（元）')+money('tf_cash','', 'oninput="this.dataset.m=1;tfCalc()"')+'</label><button class="link" onclick="tfAuto()">↻ 費用與金額恢復自動試算</button>'+
     '<div class="g2"><label>日期<input id="tf_date" type="date" value="'+TF.date+'" onchange="TF.date=this.value"></label><label>備註（選填）<input id="tf_note"></label></div>'+
@@ -898,7 +999,7 @@ function tfCalc() {
   const t = tfRead(), p = S.set.portions, after = S.set.cash + (t.ok ? t.cashChange : 0), avail = Math.max(0, p.avail + (t.buy?-1:1));
   const warns = [];
   if (t.ok && after < 0) warns.push('現金不足，無法確認');
-  if (t.ok && !t.buy && t.shares > t.floor.shares) warns.push('超過 '+esc(t.floor.name)+' 的持股（'+fn(t.floor.shares)+' 股），無法確認');
+  if (t.ok && !t.buy && t.shares > t.floor.shares) warns.push('超過 '+esc(t.floor.name)+' 的持股（'+shM(t.floor.shares)+' 股），無法確認');
   const block = warns.length;
   if (t.buy && p.avail < 1) warns.push('可用份數已經是 0，仍可買進，份數維持 0');
   const ppAfter = avail > 0 ? fm(Math.floor(after/avail)) : '無法計算';
@@ -910,7 +1011,13 @@ function tfCalc() {
 async function tfSubmit() {
   const r = tfRead(); if (!r.ok) return;
   const t = { id:TF.id, stockId:TF.stockId, side:TF.side, floorId:r.floor.id, date:val('tf_date')||todayStr(), price:r.price, shares:r.shares, fee:r.fee, other:r.other, cashChange:r.cashChange, note:val('tf_note') };
-  if (!await ask('<h3>確認'+(r.buy?'買進':'賣出')+' '+esc(r.st.code)+'</h3>'+kv('樓層', esc(r.floor.name))+kv('價格 × 股數', fm(r.price)+' × '+fn(r.shares))+kv('手續費＋稅費', fm(r.fee+r.other))+kv(r.buy?'實際扣款':'實際入帳', fm(Math.abs(r.cashChange)))+kv('日期', esc(t.date)), '確認入帳')) return;
+  const p = S.set.portions, cashAfter = S.set.cash + r.cashChange, availAfter = Math.max(0, p.avail + (r.buy ? -1 : 1)), shAfter = r.st.shares + (r.buy ? r.shares : -r.shares);
+  const html = '<h3>確認'+(r.buy?'買進':'賣出')+'</h3>'+kv('股票', stName(r.st))+kv('樓層', esc(r.floor.name))+kv('成交價格', px(r.price)+' 元')+kv(r.buy?'預計股數':'賣出股數', shM(r.shares)+' 股')+kv('預計成交金額', fm(r.amount))+
+    kv('預估手續費', fm(r.fee))+kv(r.buy?'其他成本':'交易稅及其他', fm(r.other))+
+    (r.buy ? kv('預計扣除現金', fm(-r.cashChange))+kv('交易後剩餘現金', fm(cashAfter))+kv('交易後剩餘現金份數', availAfter+' / '+p.total+' 份')
+           : kv('預計收回金額', fm(r.cashChange))+kv('交易後持股', shM(shAfter)+' 股')+kv('交易後現金', fm(cashAfter))+kv('交易後現金份數', availAfter+' / '+p.total+' 份'))+
+    kv('日期', esc(t.date))+'<div class="note">按確認後才會入帳並新增一筆交易紀錄。</div>';
+  if (!await ask(html, '確認入帳')) return;
   if (await act(d => { applyTrade(d,t); })) { closeModal(); toast('已入帳'); }
 }
 
@@ -918,16 +1025,22 @@ async function tfSubmit() {
 function pageElev() {
   const list = activeStocks(S); if (!list.length) return '<div class="card"><p class="mut">還沒有股票。</p><button class="btn w" onclick="openStockForm()">新增股票</button></div>';
   if (!list.some(s => s.id === elevSel)) elevSel = list[0].id;
-  const st = getStock(S, elevSel), cur = floorIndex(st, st.price), z = zones(st), ready = elevReady(st);
-  const rg = (x, i) => !ready ? '價格門檻未完成' : i === 0 ? '≥ '+nf(x.lo) : x.lo === 0 ? '< '+nf(x.hi) : nf(x.lo)+' ～ < '+nf(x.hi);
+  const st = getStock(S, elevSel), f = elevInfo(st), stale = st.price > 0 && st.priceDate !== todayStr();
   return rbBanner()+'<div class="chips">'+list.map(s => '<button class="chip'+(s.id===st.id?' on':'')+'" onclick="elevSel=\''+s.id+'\';render()">'+esc(s.code)+'</button>').join('')+'</div>'+
-    '<div class="card"><div class="row between"><div><b style="font-size:20px">'+stName(st)+'</b><div class="mut small">'+(st.price?'更新於 '+fmtTime(st.priceTs):'尚未輸入股價')+'</div></div><button class="price" style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:26px">'+px(st.price)+'</b><div class="small" style="color:var(--pri)">更新股價 ✎</div></button></div></div>'+
-    '<div class="card"><h3>價格樓層（基準價 '+(st.mode==='pct'?px(st.basePrice):'固定價格模式')+'）</h3>'+
-    z.map((x,i) => '<div class="floor'+(i===cur?' cur':'')+'"><div class="fn">'+esc(x.floor.name)+'</div><div class="rg num">'+rg(x,i)+(i===cur?'<br><b style="color:var(--pri)">◀ 目前股價在這層</b>':'')+'</div><div class="sh num">'+fn(x.floor.shares)+' 股</div></div>').join('')+
-    kv('實際持股（各樓層合計）', fn(st.shares)+' 股')+kv('市值', fm(st.shares*st.price))+kv('平均成本', avgTxt(st.avgCost))+
+    '<div class="card"><div class="row between"><div><b style="font-size:20px">'+stName(st)+'</b><div class="mut small">'+(st.price?'更新於 '+fmtTime(st.priceTs):'尚未輸入股價')+(stale?' <span class="badge warn">非今日</span>':'')+'</div></div><button style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:26px">'+px(st.price)+'</b><div class="small" style="color:var(--pri)">更新股價 ✎</div></button></div>'+
+    nextBox(st)+'</div>'+
+    '<div class="card"><h3>各樓層設定價格'+ii('trig')+'</h3><div class="note" style="margin-top:-4px">基準價格 '+(st.mode==='pct'?px(st.basePrice)+' 元':'（固定價格模式）')+(st.mode==='pct'?ii('base'):'')+'。點任一層可修改該層價格。</div>'+
+    f.rows.map(r => { const cur = r.i === f.cur;
+      return '<button class="floor'+(cur?' cur':'')+'" onclick="openFloorPrice(\''+st.id+'\','+r.i+')"><div class="fn">'+esc(r.floor.name)+'</div><div class="rg" style="font-size:13px"><div class="fp num">'+
+        (r.price != null ? '設定價格 '+px(r.price)+' 元' : '最低層')+'</div>'+
+        '<div>'+(r.price != null ? (r.pct != null ? (r.pct > 0 ? '下跌 '+r.pct+'%' : r.pct < 0 ? '上漲 '+(-r.pct)+'%' : '基準價')+'・' : '') : '')+'參考區間 '+rangeTxt(r)+'</div>'+
+        '<div style="margin-top:3px">'+(r.price != null ? '<span class="badge '+(r.custom?'pri':'')+'">'+(r.custom?'自訂價格':'系統計算')+'</span> ' : '')+
+        (cur ? '<span class="badge pri">目前股價在這層</span> ' : '')+'</div></div><div class="sh num">'+shM(r.floor.shares)+' 股</div></button>'; }).join('')+
+    kv('實際持股（各樓層合計）', shM(st.shares)+' 股')+kv('市值', fm(st.shares*st.price))+kv('平均成本', avgTxt(st.avgCost))+
     '<div class="btns"><button class="btn buy" onclick="openTrade(\''+st.id+'\',\'buy\')">買進</button><button class="btn sell" onclick="openTrade(\''+st.id+'\',\'sell\')">賣出</button></div>'+
     '<div class="btns"><button class="btn s" onclick="openElevEdit(\''+st.id+'\')">編輯電梯</button><button class="btn s" onclick="openHold(\''+st.id+'\')">修改持股</button><button class="btn s" onclick="openAvg(\''+st.id+'\')">平均成本</button></div>'+
-    '<div class="note">樓層只是管理標籤，不是獨立帳戶。手動修改不會產生交易紀錄。</div></div>';
+    '<button class="btn s w" style="margin-top:8px" onclick="openPriceAll()">更新全部股價</button></div>'+
+    '<details class="card"><summary>怎麼看這個畫面？</summary><p class="small">「設定價格」是該層價格區間的下緣；股價跌到這個價格，就會進入下一層。「下一個門檻」＝目前這層的設定價格。<br>價格區間只用來判斷現在在哪一層，不等於買進價格；是否買賣完全由你決定。樓層只是管理標籤，不是獨立帳戶，手動修改不會產生交易紀錄。</p></details>';
 }
 function openElevPage(id) { elevSel = id; closeModal(); go('elev'); }
 
@@ -951,7 +1064,7 @@ function drawElevEdit() {
   if (e.mode === 'pct') h += '<label>基準價（元）'+num('ed_base', inC(e.basePrice||NaN), 'oninput="edLive()"')+'</label>';
   h += '<div class="edf">';
   e.floors.forEach((f,i) => {
-    h += '<div class="row" style="margin:6px 0"><div style="width:84px"><input id="ed_n'+i+'" value="'+esc(f.name)+'" aria-label="樓層名稱"></div><div class="grow">'+int('ed_s'+i, f.shares, 'oninput="edLive()" aria-label="持股"')+'</div><span class="mut small">股</span>'+
+    h += '<div class="row" style="margin:6px 0"><div style="width:84px"><input id="ed_n'+i+'" value="'+esc(f.name)+'" aria-label="樓層名稱"></div><div class="grow">'+shin('ed_s'+i, f.shares, 'oninput="edLive()" aria-label="持股"')+'</div><span class="mut small">股</span>'+
       '<button class="btn sm s" onclick="edDel('+i+')" '+(n<2?'disabled':'')+' aria-label="刪除樓層">🗑</button></div>';
     if (i < n-1) { const t = e.thresholds[i];
       h += '<div class="edt">↓ 跌破 '+(e.mode==='pct' ? num('ed_t'+i, t.pct==null?'':t.pct, 'style="width:78px" oninput="edLive()"')+' % ＝ <b class="num" id="ed_p'+i+'"></b> 元' : num('ed_t'+i, t.price==null?'':inC(t.price), 'style="width:100px" oninput="edLive()"')+' 元')+'</div>'; }
@@ -965,18 +1078,19 @@ function edLive() {
   const e = ED.e; edRead();
   if (e.mode === 'pct') e.thresholds.forEach((t,i) => { const el = $('ed_p'+i); if (el) el.textContent = e.basePrice > 0 && t.pct != null && isFinite(t.pct) ? nf(Math.round(e.basePrice*(100-t.pct)/100)) : '—'; });
   const tot = sumSh(e.floors), st = getStock(S, ED.id);
-  $('ed_sum').innerHTML = '各樓層合計 <b>'+fn(tot)+'</b> 股'+(!ED.rb && tot !== st.shares ? '（目前實際持股 '+fn(st.shares)+' 股，儲存後會一併更新為 '+fn(tot)+' 股）' : '');
+  $('ed_sum').innerHTML = '各樓層合計 <b>'+shM(tot)+'</b> 股'+(!ED.rb && tot !== st.shares ? '（目前實際持股 '+shM(st.shares)+' 股，儲存後會一併更新為 '+shM(tot)+' 股）' : '');
 }
 function edMode(m) { edRead(); setMode(ED.e, m); drawElevEdit(); }
 function edAdd(top) { edRead(); addFloor(ED.e, top); drawElevEdit(); }
 async function edDel(i) {
   edRead(); const e = ED.e, f = e.floors[i];
-  if (f.shares && !await ask('刪除 <b>'+esc(f.name)+'</b>？該層 '+fn(f.shares)+' 股會併入相鄰樓層。')) return;
+  if (f.shares && !await ask('刪除 <b>'+esc(f.name)+'</b>？該層 '+shM(f.shares)+' 股會併入相鄰樓層。')) return;
   removeFloor(e, i); drawElevEdit();
 }
 async function saveElev() {
   edRead(); const x = ED; let clean;
   try { clean = cleanElev(x.e); } catch (e) { return toast(e.message, true); }
+  if (!x.rb && sumSh(clean.floors) !== getStock(S, x.id).shares && !await ask('<b>電梯樓層股數合計與目前持股不同</b><p class="small">儲存後實際持股會改為各層合計（'+shM(sumSh(clean.floors))+' 股）。這是資料修正，不會產生交易紀錄。確定？</p>', '確定儲存')) return;
   const run = x.rb ? act(d => { const r = draftRb(d); r.elev[x.id] = clean; }) : act(d => setElevator(d, x.id, x.e));
   if (await run) { closeModal(); toast('電梯已儲存'); }
 }
@@ -995,7 +1109,7 @@ function pageAssets() {
   if (!m.items.length) h += '<div class="card"><p class="mut">還沒有啟用的股票。</p><button class="btn w" onclick="openStockForm()">新增股票</button></div>';
   m.items.forEach((x,i) => { const st = x.st, tg = st.target;
     h += '<div class="card"><div class="row between"><b style="font-size:17px"><span class="dot" style="background:'+COLORS[i%5]+'"></span>'+stName(st)+'</b><b class="num">'+fm(x.mv)+'</b></div>'+
-      '<div class="stats">'+stat('股數', fn(st.shares))+stat('股價', px(st.price))+stat('占比', pct(x.pct)+(ts==='ok'&&tg!=null?'<small>目標 '+tg+'%</small>':''))+'</div>'+
+      '<div class="stats">'+stat('股數', shM(st.shares))+stat('股價', px(st.price))+stat('占比', pct(x.pct)+(ts==='ok'&&tg!=null?'<small>目標 '+tg+'%</small>':''))+'</div>'+
       kv('平均成本', avgTxt(st.avgCost))+(x.pl != null ? kv('未實現損益', '<span class="'+cls(x.pl)+'">'+sg(x.pl)+'（'+(x.plPct>=0?'+':'')+x.plPct.toFixed(2)+'%）</span>') : '')+'</div>'; });
   h += '<div class="card"><div class="row between"><h3 style="margin:0">目標配置</h3><button class="btn sm s" onclick="openTargets()">設定</button></div>';
   if (ts === 'none') h += '<p class="note">還沒有設定目標。設定後可以看到實際與目標的差距，僅供參考，不會限制買賣。</p>';
@@ -1039,7 +1153,7 @@ function pageRecords() {
   const codeOf = id => { const t = S.tx.find(x => x.stockId === id); return t ? t.code : id; };
   let h = rbBanner()+'<div class="chips"><button class="chip'+(TXF.stock==='all'?' on':'')+'" onclick="TXF.stock=\'all\';render()">全部</button>'+ids.map(id => '<button class="chip'+(TXF.stock===id?' on':'')+'" onclick="TXF.stock=\''+id+'\';render()">'+esc(codeOf(id))+'</button>').join('')+'</div>'+
     '<div class="card list">'+(list.length ? list.slice(0,TXF.limit).map(t => '<button class="item" onclick="txDetail(\''+t.id+'\')"><div class="grow"><b>'+esc(t.code)+'</b> <span class="badge '+t.side+'">'+(t.side==='buy'?'買進':'賣出')+'</span>'+(t.kind==='rebalance'?' <span class="badge">再平衡</span>':'')+
-      '<div class="mut small num">'+esc(t.date)+'・'+px(t.price)+' × '+fn(t.shares)+'・'+esc(t.floorName||'')+'</div></div><div class="r num"><b>'+fm(t.amount)+'</b></div></button>').join('') : '<p class="mut" style="padding:12px 0">沒有交易紀錄。</p>')+'</div>'+
+      '<div class="mut small num">'+esc(t.date)+'・'+px(t.price)+' × '+shM(t.shares)+'・'+esc(t.floorName||'')+'</div></div><div class="r num"><b>'+fm(t.amount)+'</b></div></button>').join('') : '<p class="mut" style="padding:12px 0">沒有交易紀錄。</p>')+'</div>'+
     (list.length > TXF.limit ? '<button class="btn s w" onclick="TXF.limit+=40;render()">顯示更多</button>' : '')+
     '<div class="btns"><button class="btn s" onclick="exportCSV()">匯出交易 CSV</button></div>';
   const rbs = S.rb.filter(r => r.status === 'done');
@@ -1049,7 +1163,7 @@ function pageRecords() {
 }
 function txDetail(id) {
   const t = S.tx.find(x => x.id === id); if (!t) return; const canUndo = lastTx(S) && lastTx(S).id === id && t.kind === 'trade' && t.portionDelta != null;
-  openModal('交易詳細', kv('日期', esc(t.date))+kv('股票（交易當時）', esc(t.code)+(t.name?' '+esc(t.name):''))+kv('買賣', t.side==='buy'?'買進':'賣出')+kv('樓層', esc(t.floorName||'—'))+kv('價格 × 股數', fm(t.price)+' × '+fn(t.shares))+
+  openModal('交易詳細', kv('日期', esc(t.date))+kv('股票（交易當時）', esc(t.code)+(t.name?' '+esc(t.name):''))+kv('買賣', t.side==='buy'?'買進':'賣出')+kv('樓層', esc(t.floorName||'—'))+kv('價格 × 股數', fm(t.price)+' × '+shM(t.shares))+
     kv('成交金額', fm(t.amount))+kv('手續費', fm(t.fee))+kv('稅費及其他', fm(t.other||0))+kv('現金變化', sg(t.cashChange))+kv('交易後現金', fm(t.cashAfter))+kv('週期', '第 '+t.cycleId+' 週期')+(t.note?kv('備註', esc(t.note)):'')+
     (canUndo ? '<div class="btns"><button class="btn s" onclick="doUndo(\''+id+'\')">撤銷這筆交易</button></div><div class="note">只能撤銷最後一筆日常交易，會還原現金、份數、持股與平均成本。</div>' : ''));
 }
@@ -1063,7 +1177,7 @@ function pageRb() {
     const m = summarize(S);
     return '<div class="card"><h3>再平衡</h3><p class="small mut">把目前的持股全部（或部分）賣出，再依你的新想法重新買進，並重設電梯與現金份數。所有成交資料都由你輸入，App 不會自動下單。</p>'+
       '<p class="small mut">過程分 7 個步驟，每一步都只是草稿，<b>最後確認才會更新資產</b>；中途離開下次可以繼續。</p>'+
-      kv('目前總資產', fm(m.total))+kv('共用現金', fm(m.cash))+m.items.map(x => kv(esc(x.st.code), fn(x.st.shares)+' 股・'+fm(x.mv))).join('')+
+      kv('目前總資產', fm(m.total))+kv('共用現金', fm(m.cash))+m.items.map(x => kv(esc(x.st.code), shM(x.st.shares)+' 股・'+fm(x.mv))).join('')+
       '<button class="btn w" style="margin-top:12px" onclick="rbBegin()" '+(m.items.length?'':'disabled')+'>開始再平衡</button></div>';
   }
   rbSync(S, r);
@@ -1071,36 +1185,36 @@ function pageRb() {
   let h = '<div class="steps">'+steps.map((s,i) => '<i class="'+(i<step?'ok':'')+'"></i>').join('')+'</div><div class="mut small" style="margin:0 4px 10px">第 '+step+' 步／共 7 步：'+steps[step-1]+'</div>';
   const nav = (back, next, nextText) => '<div class="btns">'+(back?'<button class="btn s" onclick="rbGo('+(step-1)+')">上一步</button>':'')+'<button class="btn" onclick="'+next+'">'+(nextText||'下一步')+'</button></div>';
   const legRow = (st, side, leg, key) => { const c = legCalc(S, st, side, leg), est = estCost(S, st, side, leg.price, leg.shares);
-    return '<div class="card"><b style="font-size:17px">'+stName(st)+'</b>'+(side==='sell'?'<span class="mut small">　持有 '+fn(st.shares)+' 股</span>':'')+
-      '<div class="g2" style="margin-top:8px"><label>成交價'+num(key+'p', inC(leg.price||NaN), '')+'</label><label>股數'+int(key+'s', leg.shares||'', 'placeholder="0"')+'</label>'+
-      '<label>手續費'+money(key+'f', leg.fee==null?'':inC(leg.fee), 'placeholder="試算 '+nf(est.fee)+'"')+'</label><label>'+(side==='sell'?'交易稅及其他':'其他成本')+money(key+'o', leg.other==null?'':inC(leg.other), 'placeholder="試算 '+nf(est.other)+'"')+'</label></div>'+
-      (leg.shares>0?kv(side==='sell'?'預計入帳':'預計扣款', fm(Math.abs(c.cash))):'')+'</div>'; };
+    return '<div class="card"><b style="font-size:17px">'+stName(st)+'</b>'+(side==='sell'?'<span class="mut small">　持有 '+shM(st.shares)+' 股</span>':'')+
+      '<div class="g2" style="margin-top:8px"><label>成交價'+num(key+'p', inC(leg.price||NaN), '')+'</label><label>股數'+shin(key+'s', leg.shares||'')+'</label>'+
+      '<label>手續費'+money(key+'f', leg.fee==null?'':inC(leg.fee), 'placeholder="自動試算"')+'</label><label>'+(side==='sell'?'交易稅及其他':'其他成本')+money(key+'o', leg.other==null?'':inC(leg.other), 'placeholder="自動試算"')+'</label></div>'+
+      (leg.shares>0?kv('預估費用', fm(c.fee+c.other))+kv(side==='sell'?'預計入帳':'預計扣款', fm(Math.abs(c.cash))):'')+'</div>'; };
   if (step === 1) {
     const m = summarize(S);
     h += '<div class="warn">開始前建議先備份。<button class="btn sm" onclick="exportJSON()">立即備份</button></div><div class="card">'+kv('目前總資產', fm(m.total))+kv('共用現金', fm(m.cash)+' <small>'+pct(m.cashPct)+'</small>')+
-      m.items.map(x => kv(esc(x.st.code)+' <small>'+fn(x.st.shares)+' 股</small>', fm(x.mv)+' <small>'+pct(x.pct)+(x.st.target!=null&&targetState(S)==='ok'?'／目標 '+x.st.target+'%':'')+'</small>')).join('')+'</div>'+
+      m.items.map(x => kv(esc(x.st.code)+' <small>'+shM(x.st.shares)+' 股</small>', fm(x.mv)+' <small>'+pct(x.pct)+(x.st.target!=null&&targetState(S)==='ok'?'／目標 '+x.st.target+'%':'')+'</small>')).join('')+'</div>'+
       nav(false, 'rbGo(2)')+'<div class="btns"><button class="btn s" onclick="rbQuit()">取消這次再平衡</button></div>';
   } else if (step === 2) {
     h += '<div class="note">逐支輸入賣出的成交資料。股數預設為全部賣出，想保留請改小，不想賣請填 0。費用留空會用試算值。</div>'+activeStocks(S).map(st => legRow(st,'sell',r.liq[st.id],'lq_'+st.id+'_')).join('')+nav(true,'rbSaveLiq(3)');
   } else if (step === 3) {
-    h += '<div class="card"><h3>清算結果</h3>'+p.rows.map(x => kv(esc(x.st.code)+' <small>賣 '+fn(r.liq[x.st.id].shares)+' 股</small>', '保留 '+fn(x.remain)+' 股・'+(x.sell.cash?'入帳 '+fm(x.sell.cash):'未賣出'))).join('')+kv('清算費用合計', fm(p.liqCost))+kv('清算後共用現金', fm(p.afterLiq))+'</div>'+
-      (p.errs.length?'<div class="warn">'+p.errs.map(esc).join('<br>')+'</div>':'')+nav(true,'rbGo(4)','確認，下一步');
+    h += '<div class="card"><h3>清算結果</h3>'+p.rows.map(x => kv(esc(x.st.code)+' <small>賣 '+shM(r.liq[x.st.id].shares)+' 股</small>', '保留 '+shM(x.remain)+' 股・'+(x.sell.cash?'入帳 '+fm(x.sell.cash):'未賣出'))).join('')+kv('清算費用合計', fm(p.liqCost))+kv('清算後共用現金', fm(p.afterLiq))+'</div>'+
+      (p.errs.length?'<div class="warn">'+p.errs.map(e => mtxt(esc(e))).join('<br>')+'</div>':'')+nav(true,'rbGo(4)','確認，下一步');
   } else if (step === 4) {
     const ts = targetState(S);
     h += '<div class="card"><h3>可用現金</h3>'+kv('清算後現金', fm(p.afterLiq))+(ts==='ok'?kv('依目標配置的理想金額（參考）', activeStocks(S).map(s => esc(s.code)+' '+fm(Math.round(p.total*s.target/100))).join('<br>')):'')+'</div>'+
       activeStocks(S).map(st => legRow(st,'buy',r.buy[st.id],'by_'+st.id+'_')).join('')+
-      '<div class="card"><label>最終保留現金（留空＝買進後剩下的現金）'+money('rb_keep', r.keepCash==null?'':inC(r.keepCash), 'placeholder="'+nf(p.autoCash)+'"')+'</label><div class="note">買進後現金：'+fm(p.autoCash)+'。填寫保留現金可以手動覆蓋（例如費用與實際對帳有差異時）。</div></div>'+
-      (p.errs.length?'<div class="warn">'+p.errs.map(esc).join('<br>')+'</div>':'')+nav(true,'rbSaveBuy(5)');
+      '<div class="card"><label>最終保留現金（留空＝買進後剩下的現金）'+money('rb_keep', r.keepCash==null?'':inC(r.keepCash), 'placeholder="自動"')+'</label><div class="note">買進後現金：'+fm(p.autoCash)+'。填寫保留現金可以手動覆蓋（例如費用與實際對帳有差異時）。</div></div>'+
+      (p.errs.length?'<div class="warn">'+p.errs.map(e => mtxt(esc(e))).join('<br>')+'</div>':'')+nav(true,'rbSaveBuy(5)');
   } else if (step === 5) {
     h += '<div class="note">每支股票各自設定新電梯。沒改的會沿用原本的設定。</div>'+p.rows.map(x => { const e = rbElev(S,r,x), set = !!r.elev[x.st.id];
-      return '<div class="card"><div class="row between"><div><b>'+stName(x.st)+'</b><div class="mut small">再平衡後 '+fn(x.final)+' 股・'+e.floors.length+' 層'+(set?'・已調整':'')+'</div></div><button class="btn sm s" onclick="openElevEdit(\''+x.st.id+'\',1)">設定電梯</button></div></div>'; }).join('')+nav(true,'rbGo(6)');
+      return '<div class="card"><div class="row between"><div><b>'+stName(x.st)+'</b><div class="mut small">再平衡後 '+shM(x.final)+' 股・'+e.floors.length+' 層'+(set?'・已調整':'')+'</div></div><button class="btn sm s" onclick="openElevEdit(\''+x.st.id+'\',1)">設定電梯</button></div></div>'; }).join('')+nav(true,'rbGo(6)');
   } else if (step === 6) {
     h += '<div class="card"><h3>現金份數</h3><div class="g2"><label>現金總份數'+int('rb_pt', r.portions.total)+'</label><label>目前可用份數'+int('rb_pa', r.portions.avail)+'</label></div><div class="note">再平衡後重新設定。預設可用份數＝總份數。</div></div>'+nav(true,'rbSavePortions(7)');
   } else {
     h += '<div class="card"><h3>最後確認</h3>'+kv('再平衡前總資產', fm(summarize(S).total))+kv('再平衡後總資產（估）', fm(p.total))+kv('最終現金', fm(p.finalCash))+
-      p.rows.map(x => kv(esc(x.st.code), fn(x.st.shares)+' → '+fn(x.final)+' 股')).join('')+kv('現金份數', r.portions.avail+' / '+r.portions.total)+kv('交易費用合計', fm(p.liqCost+p.buyCost))+'</div>'+
+      p.rows.map(x => kv(esc(x.st.code), shM(x.st.shares)+' → '+shM(x.final)+' 股')).join('')+kv('現金份數', r.portions.avail+' / '+r.portions.total)+kv('交易費用合計', fm(p.liqCost+p.buyCost))+'</div>'+
       '<div class="card"><h3>舊的交易紀錄怎麼處理？</h3><label class="chk"><input type="radio" name="rb_h" value="keep" checked>保留（舊週期可查詢）</label><label class="chk"><input type="radio" name="rb_h" value="reset">全部清除（現金與持股保留）</label><div class="note">兩種都會先請你確認備份。</div></div>'+
-      (p.errs.length?'<div class="warn">'+p.errs.map(esc).join('<br>')+'</div>':'')+nav(true,'rbDone()','確認完成再平衡');
+      (p.errs.length?'<div class="warn">'+p.errs.map(e => mtxt(esc(e))).join('<br>')+'</div>':'')+nav(true,'rbDone()','確認完成再平衡');
   }
   return h+(step>1?'<div class="btns"><button class="link" onclick="rbQuit()">放棄這次再平衡</button></div>':'');
 }
@@ -1148,7 +1262,7 @@ function pageSettings() {
     '<label>股票顯示方式<select onchange="setHome(\'label\',this.value)">'+mk('both','代號與名稱',hm.label)+mk('code','只顯示代號',hm.label)+mk('name','只顯示名稱',hm.label)+'</select></label>'+
     '<div class="small mut" style="margin-bottom:6px">功能入口（可隱藏、調整順序）</div>'+Object.keys(MENU).map(k => { const i = hm.menu.indexOf(k);
       return '<div class="row" style="margin-bottom:6px"><label class="chk grow" style="margin:0"><input type="checkbox" '+(i>=0?'checked':'')+' onchange="toggleMenu(\''+k+'\',this.checked)">'+MENU[k][0]+' '+MENU[k][1]+'</label><button class="btn sm s" '+(i>0?'':'disabled')+' onclick="moveMenu(\''+k+'\',-1)">▲</button><button class="btn sm s" '+(i>=0&&i<hm.menu.length-1?'':'disabled')+' onclick="moveMenu(\''+k+'\',1)">▼</button></div>'; }).join('')+'</div>'+
-    '<div class="card"><h3>金額隱私</h3><div class="note">用右上角的眼睛切換。每次開啟 App 預設隱藏。</div><label class="chk"><input type="checkbox" '+(rememberPriv?'checked':'')+' onchange="rememberPriv=this.checked;savePriv()">記住上次的遮蔽狀態</label></div>'+
+    '<div class="card"><h3>金額隱私</h3><div class="note">用右上角的眼睛切換。財產數字（金額、股數）隱藏時一律顯示固定長度的 ●●●●●●，預設每次開啟都隱藏；股價、電梯價格與百分比不會遮蔽。</div><label class="chk"><input type="checkbox" '+(rememberPriv?'checked':'')+' onchange="rememberPriv=this.checked;savePriv()">記住上次的顯示／隱藏狀態</label></div>'+
     '<details class="card"><summary>手續費試算設定</summary><div class="g2"><label>買進費率'+num('f_b', f.buyRate)+'</label><label>賣出費率'+num('f_s', f.sellRate)+'</label><label>折扣（0.6＝6折）'+num('f_d', f.discount)+'</label><label>整股最低（元）'+num('f_mw', f.minFeeWhole)+'</label><label>零股最低（元）'+num('f_mo', f.minFeeOdd)+'</label></div>'+
     '<button class="btn w" onclick="saveFees()">儲存</button><div class="note">只用來帶入試算值，實際以你輸入的為準。各股票的交易稅率在「股票管理→修改」設定。</div></details>'+
     '<details class="card"><summary>其他</summary><div class="btns"><button class="btn s" onclick="dlSnapshot()">下載升級前原始資料</button><button class="btn s" onclick="go(\'rb\')">再平衡</button></div>'+
