@@ -110,7 +110,7 @@ button.floor{width:100%;text-align:left;font:inherit;color:inherit;border:2px so
 <script>
 // ===== ENGINE START =====
 // 金額與價格一律以「分」(整數) 計算，股數為整數。
-const APP_VERSION = 'v2.2.0';
+const APP_VERSION = 'v2.3.0';
 const SCHEMA = 3, DB_NAME = 'InvestmentStrategyDB', DB_VERSION = 2, MAX_ACTIVE = 5;
 const DATA_STORES = ['Settings','Assets','Stocks','TierStates','Cycles','Transactions','CashFlows','PriceHistory','Rebalances'];
 const todayStr = () => { const d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); };
@@ -225,9 +225,16 @@ function reconcile(floors, total, sink) {
 
 // ---- 股票管理 ----
 const checkRoom = S => {};   // 股票數量不設上限
-function recordPrice(S, st, price, date) {
-  st.price = price; st.priceTs = Date.now(); st.priceDate = date || todayStr();
-  S.ph.push({ id:uid(), stockId:st.id, symbol:st.code, price, date:st.priceDate, ts:st.priceTs });
+// meta: {source:'manual'|'TWSE'|'TPEx', market, fetchedAt}。priceDate＝行情所屬交易日；priceTs/priceFetchedAt＝App 取得（或輸入）的時間
+function recordPrice(S, st, price, date, meta) {
+  meta = meta || {}; const now = meta.fetchedAt || Date.now();
+  st.price = price; st.priceTs = now; st.priceFetchedAt = now; st.priceDate = date || todayStr(); st.priceSource = meta.source || 'manual'; st.market = meta.market || '';
+  S.ph.push({ id:uid(), stockId:st.id, symbol:st.code, price, date:st.priceDate, ts:now, fetchedAt:now, source:st.priceSource, market:st.market });
+}
+// 官方收盤價：只更新股價資料，不動持股、現金、樓層與基準價，也不產生交易
+function setOfficialPrices(S, items) {
+  must(items.length, '沒有可寫入的收盤價');
+  items.forEach(x => { must(x.price > 0 && /^\d{4}-\d{2}-\d{2}$/.test(x.date) && (x.source === 'TWSE' || x.source === 'TPEx'), '官方資料不完整，已中止'); recordPrice(S, getStock(S,x.id), x.price, x.date, x); });
 }
 function addStock(S, f) {
   checkRoom(S);
@@ -279,6 +286,53 @@ function calcAvg(S, id) {
     else { sh -= t.shares; if (sh <= 0) { sh = 0; avg = 0; } }
   }
   return sh > 0 && sh === getStock(S,id).shares ? avg : null;
+}
+
+// ---- 官方收盤價（TWSE 上市／TPEx 上櫃）解析：純函式，可測試 ----
+const srcLabel = st => st.priceSource === 'TWSE' ? 'TWSE 證交所' : st.priceSource === 'TPEx' ? 'TPEx 櫃買中心' : st.priceSource === 'manual' ? '手動輸入' : '手動／舊資料';
+const fmtYmd = d => d ? String(d).replace(/-/g,'/') : '日期不明';
+function parseDate(v) {   // 支援 民國 1141218／114/12/18、西元 20251218／2025-12-18／2025/12/18
+  const s = String(v == null ? '' : v).trim().replace(/[\/.\-]/g,''); if (!/^\d{7}$|^\d{8}$/.test(s)) return null;
+  const y = s.length === 7 ? +s.slice(0,3) + 1911 : +s.slice(0,4), m = +s.slice(-4,-2), d = +s.slice(-2);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return null; return y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+}
+const FK = { code:['Code','SecuritiesCompanyCode','證券代號','股票代號','代號'], name:['Name','CompanyName','證券名稱','名稱'], close:['ClosingPrice','Close','收盤價','收盤'], date:['Date','日期','資料日期'] };
+const pick = (row, keys) => { for (const k of keys) if (row && row[k] != null && String(row[k]).trim() !== '') return String(row[k]).trim(); return ''; };
+function parsePx(v) { const s = String(v||'').replace(/,/g,'').trim(); if (!/^\d+(\.\d+)?$/.test(s)) return null; const n = Math.round(parseFloat(s)*100); return n > 0 ? n : null; }
+// 最近一個「應該已經公布收盤價」的交易日（只排除週末，不含國定假日；台灣時間 15:00 後才算當日）
+function expectedTradingDate(now) {
+  const d = new Date(now.getTime()); if (!(d.getDay() >= 1 && d.getDay() <= 5 && d.getHours() >= 15)) d.setDate(d.getDate() - 1);
+  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+const priceStale = (st, now) => !(st.price > 0) || !st.priceDate || st.priceDate < expectedTradingDate(now || new Date());
+// src: { twse:{rows,err}, avg:{rows,err}, tpex:{rows,err} }  → 每個代號一筆結果
+const OFR = { ok:'成功取得', stale:'成功（行情日期較舊）', none:'查無資料', badcode:'股票代號無法辨識', conn:'API 連線失敗', format:'資料格式異常', dup:'代號重複，請人工確認' };
+function officialLookup(codes, src, now) {
+  const exp = expectedTradingDate(now || new Date());
+  const idx = (rows, market) => { const m = new Map(); (rows||[]).forEach(r => { const c = pick(r, FK.code).toUpperCase(); if (c) { if (!m.has(c)) m.set(c, []); m.get(c).push({ r, market }); } }); return m; };
+  const tw = idx(src.twse && src.twse.rows, 'TWSE'), ax = idx(src.avg && src.avg.rows, 'TWSE'), tp = idx(src.tpex && src.tpex.rows, 'TPEx');
+  const twDate = (() => { for (const r of (src.avg && src.avg.rows) || []) { const d = parseDate(pick(r, FK.date)); if (d) return d; } return null; })();
+  const twOk = !!(src.twse && !src.twse.err) || !!(src.avg && !src.avg.err), tpOk = !!(src.tpex && !src.tpex.err);
+  return codes.map(code0 => {
+    const code = String(code0||'').trim().toUpperCase(), out = { code, status:'none', msg:OFR.none };
+    const fin = (st, extra) => Object.assign(out, { status:st, msg:OFR[st] }, extra||{}); 
+    if (!/^[0-9A-Z]{4,7}$/.test(code)) return fin('badcode');
+    const a = tw.get(code) || ax.get(code), b = tp.get(code);
+    if (a && b) return fin('dup');
+    if (!a && !b) return (!twOk || !tpOk) ? fin('conn', { msg:'查無資料，且'+(!twOk&&!tpOk?'上市與上櫃':!twOk?'上市':'上櫃')+'資料連線失敗，無法確認' }) : fin('none');
+    const hit = (a || b)[0], market = hit.market, row = hit.r, source = market;
+    let rowP = parsePx(pick(row, FK.close)), date = parseDate(pick(row, FK.date));
+    if (market === 'TWSE') {   // STOCK_DAY_ALL 若沒有日期，改用 STOCK_DAY_AVG_ALL 同一檔的日期；收盤價缺值時以 AVG_ALL 補
+      const x = (ax.get(code)||[])[0]; if (x) { if (!date) date = parseDate(pick(x.r, FK.date)); if (rowP == null) rowP = parsePx(pick(x.r, FK.close)); }
+      if (!date) date = twDate;
+    }
+    const name = pick(row, FK.name) || pick(((ax.get(code)||[])[0]||{}).r, FK.name);
+    if (!pick(row, FK.close) || /^[-–—\s]*$/.test(pick(row, FK.close))) return fin('none', { market, source, name, msg:'當日沒有成交價（可能停牌或未交易）' });
+    if (rowP == null) return fin('format', { market, source, name, msg:'收盤價欄位不是有效數字' });
+    if (!date) return fin('format', { market, source, name, msg:'官方資料沒有可確認的行情日期，為避免標錯日期不寫入' });
+    return fin(date < exp ? 'stale' : 'ok', { market, source, name, price:rowP, date, msg: date < exp ? '行情日期為 '+fmtYmd(date)+'，較新的收盤價可能尚未公布或當天休市' : OFR.ok });
+  });
 }
 
 // ---- 電梯顯示資訊：設定價格、觸發、下一個買進價 ----
@@ -773,26 +827,26 @@ function nextBox(st) {
     : '<div class="next">下一個門檻 <b>'+px(f.next.price)+' 元</b>'+ii('trig')+'<br><span class="small">尚有 '+nf(f.dist)+' 元・距離門檻 '+f.need.toFixed(2)+'%</span></div>';
   return h;
 }
-const staleStocks = () => activeStocks(S).filter(s => !(s.price > 0) || s.priceDate !== todayStr());
+const staleStocks = () => activeStocks(S).filter(s => priceStale(s));
+const priceMeta = st => !(st.price > 0) ? '尚未有股價' : '行情日期 '+fmtYmd(st.priceDate)+'・來源 '+srcLabel(st)+'・'+(st.priceSource === 'TWSE' || st.priceSource === 'TPEx' ? '取得' : '輸入')+' '+fmtTime(st.priceFetchedAt || st.priceTs);
 function pageHome() {
-  const h = S.set.home, list = activeStocks(S), m = summarize(S); let out = rbBanner();
+  const h = S.set.home, list = activeStocks(S); let out = rbBanner();
   if (S.set.notice) out += '<div class="warn">'+esc(S.set.notice)+'<br><button class="btn sm s" onclick="act(d=>{d.set.notice=\'\'})">知道了</button></div>';
   const ref = S.set.backupAt || S.set.setupAt;
   if (hasData(S) && ref && Date.now()-ref > (S.set.backupAt?14:3)*864e5) out += '<div class="warn">'+(S.set.backupAt?'超過 14 天沒有備份了。':'你還沒有備份過資料。')+'<br><button class="btn sm" onclick="exportJSON()">立即備份</button></div>';
   if (!list.length) return out+'<div class="card"><h3>開始使用</h3><p class="mut small">兩個步驟就能開始，之後都能隨時修改。</p><button class="btn w" onclick="openStockForm()">① 新增第一支股票</button><div class="btns"><button class="btn s" onclick="openCash()">② 設定現金與份數</button></div></div>'+
     (hasData(S)?'':'<button class="link" onclick="go(\'set\')">已經有備份檔？到設定還原</button>')+menuHtml();
-  out += '<div class="card"><div class="mut small">總資產</div><div class="hero num">'+fm(m.total)+'</div>'+
-    '<div class="bar"><i style="width:'+m.cashPct+'%;background:'+CASHC+'"></i>'+m.items.map((x,i) => '<i style="width:'+x.pct+'%;background:'+COLORS[i%5]+'"></i>').join('')+'</div>'+
-    '<div class="small mut"><span class="dot" style="background:'+CASHC+'"></span>現金 '+pct(m.cashPct)+m.items.map((x,i) => '　<span class="dot" style="background:'+COLORS[i%5]+'"></span>'+esc(x.st.code)+' '+pct(x.pct)).join('')+'</div>'+
-    kv('剩餘現金份數'+ii('port'), S.set.portions.avail+' / '+S.set.portions.total+' 份')+'</div>';
-  const old = staleStocks();
-  out += old.length ? '<div class="warn"><b>先確認股價</b><br>'+old.map(s => esc(s.code)+(s.price>0?'（最後更新 '+esc(s.priceDate||'日期不明')+'）':'（尚未輸入）')).join('、')+' 不是今天的股價。<br><button class="btn sm" onclick="openPriceAll()">更新全部股價</button></div>' : '<div class="note" style="margin:0 4px 8px">✓ 今天的股價都已更新</div>';
+  const old = staleStocks(), exp = expectedTradingDate(new Date());
+  out += '<div class="card"><div class="row between"><div><b>今日股價狀態</b><div class="mut small">最近交易日 '+fmtYmd(exp)+'</div></div><span class="badge '+(old.length?'warn':'ok')+'">'+(old.length ? old.length+' 支較舊或缺價' : '全部已是最新')+'</span></div>'+
+    (old.length ? '<div class="small mut" style="margin-top:6px">'+old.map(s => esc(s.code)+(s.price>0?'（'+fmtYmd(s.priceDate)+'）':'（缺價）')).join('、')+'</div>' : '')+
+    '<button class="btn w" style="margin-top:10px" onclick="openOfficial()">一鍵取得全部股票收盤價</button><div class="btns"><button class="btn s sm" onclick="openPriceAll()">手動輸入股價</button></div></div>';
   out += h.stocks ? list.map(st => '<div class="card">'+
       '<div class="row"><button class="grow" style="border:0;background:none;text-align:left;padding:0" onclick="openElevPage(\''+st.id+'\')">'+
       (h.label !== 'name' || !st.name ? '<b style="font-size:18px">'+esc(st.code)+'</b>' : '<b style="font-size:18px">'+esc(st.name)+'</b>')+(h.label === 'both' && st.name ? '<div class="mut small">'+esc(st.name)+'</div>' : '')+'</button>'+
-      (h.price ? '<button style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:22px">'+px(st.price)+'</b><div class="mut" style="font-size:11px">'+(st.price?fmtTime(st.priceTs):'點此輸入')+' ✎</div></button>' : '')+
-      '<button class="link" style="font-size:20px" onclick="openStockForm(\''+st.id+'\')" aria-label="修改 '+esc(st.code)+'">⋯</button></div>'+nextBox(st)+'</div>').join('') : '';
-  out += old.length ? '' : '<button class="btn s w" style="margin-bottom:4px" onclick="openPriceAll()">更新全部股價</button>';
+      (h.price ? '<button style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:22px">'+px(st.price)+'</b><div class="mut" style="font-size:11px">'+(st.price?'收盤／最新價 ✎':'點此輸入')+'</div></button>' : '')+
+      '<button class="link" style="font-size:20px" onclick="openStockForm(\''+st.id+'\')" aria-label="修改 '+esc(st.code)+'">⋯</button></div>'+
+      '<div class="mut" style="font-size:12px;margin:2px 0 4px">'+priceMeta(st)+'</div>'+nextBox(st)+
+      '<button class="link" onclick="openElevPage(\''+st.id+'\')">進入股價電梯 ›</button></div>').join('') : '';
   return out+menuHtml();
 }
 const menuHtml = () => '<div class="menu">'+S.set.home.menu.map(k => '<button class="'+(k==='trade'?'hot':'')+'" onclick="'+(k==='trade'?'openTrade()':'go(\''+k+'\')')+'"><i>'+MENU[k][0]+'</i>'+MENU[k][1]+'</button>').join('')+'</div>';
@@ -800,7 +854,7 @@ const menuHtml = () => '<div class="menu">'+S.set.home.menu.map(k => '<button cl
 // ============ 股價 ============
 function openPrice(id) {
   const st = getStock(S,id);
-  openModal(esc(st.code)+' 目前股價', '<label>目前股價（元）'+num('pr_v', '', 'placeholder="'+(st.price?px(st.price):'')+'"')+'</label><button class="btn w" onclick="savePrice(\''+id+'\',\'pr_v\')">更新股價</button>');
+  openModal(esc(st.code)+' 目前股價', '<label>目前股價（元）'+num('pr_v', '', 'placeholder="'+(st.price?px(st.price):'')+'"')+'</label><button class="btn w" onclick="savePrice(\''+id+'\',\'pr_v\')">手動更新股價</button><div class="btns"><button class="btn s" onclick="openOfficial(\''+id+'\')">取得官方收盤價</button></div><div class="note">'+esc(priceMeta(st))+'</div>');
   $('pr_v').focus();
 }
 async function savePrice(id, input) {
@@ -810,9 +864,9 @@ async function savePrice(id, input) {
 
 function openPriceAll() {
   const list = activeStocks(S); if (!list.length) return toast('請先新增股票');
-  openModal('更新全部股價', list.map(st => { const stale = st.price > 0 && st.priceDate !== todayStr();
+  openModal('更新全部股價', list.map(st => { const stale = st.price > 0 && priceStale(st);
     return '<div class="card" style="box-shadow:none;background:var(--soft);padding:12px"><div class="row between"><b>'+stName(st)+'</b><span class="small mut">'+(st.price>0?px(st.price)+' 元・'+esc(st.priceDate||''):'尚未輸入')+'</span></div>'+
-      (!(st.price>0)?'<span class="badge warn">缺少股價</span>':stale?'<span class="badge warn">不是今天的價格</span>':'<span class="badge ok">今天已更新</span>')+
+      (!(st.price>0)?'<span class="badge warn">缺少股價</span>':stale?'<span class="badge warn">行情日期較舊</span>':'<span class="badge ok">已是最新可用交易日</span>')+
       '<label style="margin:6px 0 0">新股價（元，留空＝不更新）'+num('pa_'+st.id, '', 'placeholder="'+(st.price>0?px(st.price):'請輸入')+'"')+'</label></div>'; }).join('')+
     '<button class="btn w" onclick="savePriceAll()">儲存已輸入的股價</button><div class="note">留空的股票會保留原本的股價與更新日期，不會變成 0，也不會被當成最新報價。</div>');
 }
@@ -1025,9 +1079,9 @@ async function tfSubmit() {
 function pageElev() {
   const list = activeStocks(S); if (!list.length) return '<div class="card"><p class="mut">還沒有股票。</p><button class="btn w" onclick="openStockForm()">新增股票</button></div>';
   if (!list.some(s => s.id === elevSel)) elevSel = list[0].id;
-  const st = getStock(S, elevSel), f = elevInfo(st), stale = st.price > 0 && st.priceDate !== todayStr();
+  const st = getStock(S, elevSel), f = elevInfo(st), stale = st.price > 0 && priceStale(st);
   return rbBanner()+'<div class="chips">'+list.map(s => '<button class="chip'+(s.id===st.id?' on':'')+'" onclick="elevSel=\''+s.id+'\';render()">'+esc(s.code)+'</button>').join('')+'</div>'+
-    '<div class="card"><div class="row between"><div><b style="font-size:20px">'+stName(st)+'</b><div class="mut small">'+(st.price?'更新於 '+fmtTime(st.priceTs):'尚未輸入股價')+(stale?' <span class="badge warn">非今日</span>':'')+'</div></div><button style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:26px">'+px(st.price)+'</b><div class="small" style="color:var(--pri)">更新股價 ✎</div></button></div>'+
+    '<div class="card"><div class="row between"><div><b style="font-size:20px">'+stName(st)+'</b><div class="mut small">'+priceMeta(st)+(stale?' <span class="badge warn">較舊</span>':'')+'</div></div><button style="border:0;background:none;text-align:right" onclick="openPrice(\''+st.id+'\')"><b class="num" style="font-size:26px">'+px(st.price)+'</b><div class="small" style="color:var(--pri)">更新股價 ✎</div></button></div>'+
     nextBox(st)+'</div>'+
     '<div class="card"><h3>各樓層設定價格'+ii('trig')+'</h3><div class="note" style="margin-top:-4px">基準價格 '+(st.mode==='pct'?px(st.basePrice)+' 元':'（固定價格模式）')+(st.mode==='pct'?ii('base'):'')+'。點任一層可修改該層價格。</div>'+
     f.rows.map(r => { const cur = r.i === f.cur;
@@ -1110,7 +1164,7 @@ function pageAssets() {
   m.items.forEach((x,i) => { const st = x.st, tg = st.target;
     h += '<div class="card"><div class="row between"><b style="font-size:17px"><span class="dot" style="background:'+COLORS[i%5]+'"></span>'+stName(st)+'</b><b class="num">'+fm(x.mv)+'</b></div>'+
       '<div class="stats">'+stat('股數', shM(st.shares))+stat('股價', px(st.price))+stat('占比', pct(x.pct)+(ts==='ok'&&tg!=null?'<small>目標 '+tg+'%</small>':''))+'</div>'+
-      kv('平均成本', avgTxt(st.avgCost))+(x.pl != null ? kv('未實現損益', '<span class="'+cls(x.pl)+'">'+sg(x.pl)+'（'+(x.plPct>=0?'+':'')+x.plPct.toFixed(2)+'%）</span>') : '')+'</div>'; });
+      kv('平均成本', avgTxt(st.avgCost))+'</div>'; });
   h += '<div class="card"><div class="row between"><h3 style="margin:0">目標配置</h3><button class="btn sm s" onclick="openTargets()">設定</button></div>';
   if (ts === 'none') h += '<p class="note">還沒有設定目標。設定後可以看到實際與目標的差距，僅供參考，不會限制買賣。</p>';
   else {
@@ -1300,6 +1354,48 @@ function clearData() {
 async function doClear() {
   if (val('cl_t') !== '清除') return toast('請輸入「清除」', true);
   try { await persist(newState(), { force:true, wipe:true }); S = await loadState(); closeModal(); go('home'); toast('已清除'); } catch (e) { toast(e.message, true); }
+}
+
+// ============ 官方收盤價（TWSE／TPEx） ============
+const OFFICIAL = [
+  ['twse', 'TWSE 上市收盤價', 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL'],
+  ['avg',  'TWSE 上市日期／備援', 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_AVG_ALL'],
+  ['tpex', 'TPEx 上櫃收盤價', 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes'],
+  ['tpex2','TPEx 上櫃（備援）', 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes'] ];
+async function getJSON(url) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 25000);
+  try { const r = await fetch(url, { signal:c.signal, cache:'no-store', headers:{ accept:'application/json' } }); if (!r.ok) throw new Error('HTTP '+r.status); const j = await r.json(); if (!Array.isArray(j)) throw new Error('回傳不是資料陣列'); return j; }
+  catch (e) { throw new Error(e.name === 'AbortError' ? '逾時（25 秒）' : e instanceof TypeError ? '無法連線（網路中斷，或官方網站不允許從網頁直接讀取 CORS）' : e.message); }
+  finally { clearTimeout(t); }
+}
+async function fetchOfficial() {
+  const meta = [], src = {}, run = async (k, label, url) => { try { const rows = await getJSON(url); src[k] = { rows }; meta.push({ label, url, ok:true, count:rows.length, fields:rows[0] ? Object.keys(rows[0]).join('、') : '（空）' }); }
+    catch (e) { src[k] = { rows:[], err:e.message }; meta.push({ label, url, ok:false, err:e.message }); } };
+  await Promise.all(OFFICIAL.filter(x => x[0] !== 'tpex2').map(x => run(x[0], x[1], x[2])));
+  if (src.tpex.err) { const x = OFFICIAL[3]; await run('tpex2', x[1], x[2]); if (!src.tpex2.err) src.tpex = src.tpex2; }
+  src.meta = meta; src.fetchedAt = Date.now(); return src;
+}
+let OF = null;
+async function openOfficial(onlyId) {
+  const list = onlyId ? [getStock(S,onlyId)] : activeStocks(S); if (!list.length) return toast('請先新增股票');
+  OF = { list, res:null }; openModal('取得官方收盤價', '<p class="mut">正在查詢證交所與櫃買中心…（最多約 25 秒）</p>');
+  const src = await fetchOfficial(); if (!OF) return;
+  OF.src = src; OF.res = officialLookup(list.map(s => s.code), src, new Date()); drawOfficial();
+}
+function drawOfficial() {
+  const { list, res, src } = OF, okCount = res.filter(r => r.status === 'ok' || r.status === 'stale').length;
+  openModal('官方收盤價查詢結果', res.map((r,i) => { const st = list[i], good = r.status === 'ok' || r.status === 'stale';
+    return '<div class="card" style="box-shadow:none;background:var(--soft);padding:12px"><div class="row between"><b>'+stName(st)+'</b>'+(good ? '<label class="chk" style="margin:0"><input type="checkbox" id="of_'+i+'" checked>寫入</label>' : '')+'</div>'+
+      '<div class="small mut">'+(r.name ? esc(r.name)+'・' : '')+(r.market ? (r.market === 'TWSE' ? '上市' : '上櫃') : '市場未知')+'</div>'+
+      kv('原本股價', st.price > 0 ? px(st.price)+' 元（'+fmtYmd(st.priceDate)+'）' : '—')+(good ? kv('官方收盤價', '<b>'+px(r.price)+' 元</b>')+kv('行情日期', fmtYmd(r.date))+kv('資料來源', r.market === 'TWSE' ? 'TWSE 證交所' : 'TPEx 櫃買中心') : '')+
+      '<div class="small '+(r.status==='ok'?'':'pos')+'" style="margin-top:4px">'+(r.status==='ok'?'✓ ':'⚠ ')+esc(r.msg)+'</div></div>'; }).join('')+
+    '<button class="btn w" onclick="saveOfficial()" '+(okCount?'':'disabled')+'>寫入已勾選的收盤價</button><div class="note">失敗或查無資料的股票會保留原本股價，不會變成 0。寫入只更新股價，不會改動持股、現金、樓層或產生交易。</div>'+
+    '<details style="margin-top:8px"><summary class="small" style="color:var(--pri)">連線詳情（除錯用）</summary>'+src.meta.map(m => '<div class="small" style="margin:6px 0"><b>'+esc(m.label)+'</b>：'+(m.ok ? '✓ '+m.count+' 筆<br><span class="mut">欄位：'+esc(m.fields)+'</span>' : '<span class="pos">✗ '+esc(m.err)+'</span>')+'</div>').join('')+'<div class="note">取得時間 '+fmtTime(src.fetchedAt)+'。行情日期以官方資料內容為準；官方資料沒有提供公布時分，App 只記錄自己的取得時間。</div></details>');
+}
+async function saveOfficial() {
+  const items = []; OF.res.forEach((r,i) => { const el = $('of_'+i); if (el && el.checked) items.push({ id:OF.list[i].id, price:r.price, date:r.date, source:r.market, market:r.market === 'TWSE' ? '上市' : '上櫃', fetchedAt:OF.src.fetchedAt }); });
+  if (!items.length) return toast('沒有勾選任何股票', true);
+  if (await act(d => setOfficialPrices(d, items))) { closeModal(); toast('已寫入 '+items.length+' 支收盤價'); }
 }
 
 // ============ App 更新（只處理程式快取，不碰 IndexedDB） ============
