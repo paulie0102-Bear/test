@@ -110,7 +110,7 @@ button.floor{width:100%;text-align:left;font:inherit;color:inherit;border:2px so
 <script>
 // ===== ENGINE START =====
 // 金額與價格一律以「分」(整數) 計算，股數為整數。
-const APP_VERSION = 'v2.3.0';
+const APP_VERSION = 'v2.3.1';
 const SCHEMA = 3, DB_NAME = 'InvestmentStrategyDB', DB_VERSION = 2, MAX_ACTIVE = 5;
 const DATA_STORES = ['Settings','Assets','Stocks','TierStates','Cycles','Transactions','CashFlows','PriceHistory','Rebalances'];
 const todayStr = () => { const d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); };
@@ -299,15 +299,27 @@ function parseDate(v) {   // 支援 民國 1141218／114/12/18、西元 20251218
 const FK = { code:['Code','SecuritiesCompanyCode','證券代號','股票代號','代號'], name:['Name','CompanyName','證券名稱','名稱'], close:['ClosingPrice','Close','收盤價','收盤'], date:['Date','日期','資料日期'] };
 const pick = (row, keys) => { for (const k of keys) if (row && row[k] != null && String(row[k]).trim() !== '') return String(row[k]).trim(); return ''; };
 function parsePx(v) { const s = String(v||'').replace(/,/g,'').trim(); if (!/^\d+(\.\d+)?$/.test(s)) return null; const n = Math.round(parseFloat(s)*100); return n > 0 ? n : null; }
-// 最近一個「應該已經公布收盤價」的交易日（只排除週末，不含國定假日；台灣時間 15:00 後才算當日）
-function expectedTradingDate(now) {
-  const d = new Date(now.getTime()); if (!(d.getDay() >= 1 && d.getDay() <= 5 && d.getHours() >= 15)) d.setDate(d.getDate() - 1);
-  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
-  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+// 台灣時間（Asia/Taipei）的年月日時；不依賴手機時區
+function tpeNow(now) {
+  const p = {}; new Intl.DateTimeFormat('en-GB', { timeZone:'Asia/Taipei', hourCycle:'h23', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit' }).formatToParts(now).forEach(x => p[x.type] = x.value);
+  return { y:+p.year, m:+p.month, d:+p.day, h:+p.hour };
 }
-const priceStale = (st, now) => !(st.price > 0) || !st.priceDate || st.priceDate < expectedTradingDate(now || new Date());
+// 最近一個「應該已經公布收盤價」的交易日：台灣時間、只排除週末（國定假日無法預知，改由 priceStale 用實際取得結果判斷）；15:00 後才算當日
+function expectedTradingDate(now) {
+  const t = tpeNow(now || new Date()); const d = new Date(Date.UTC(t.y, t.m-1, t.d));
+  const wd = d.getUTCDay(); if (!(wd >= 1 && wd <= 5 && t.h >= 15)) d.setUTCDate(d.getUTCDate() - 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() - 1);
+  return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0')+'-'+String(d.getUTCDate()).padStart(2,'0');
+}
+// 行情日期比預期舊時才視為「待更新」；但若已在該交易日 15:00（台灣）之後官方取得過，仍是較舊日期，代表那是最新可用行情（假日／休市），不再提醒
+function priceStale(st, now) {
+  if (!(st.price > 0) || !st.priceDate) return true;
+  const exp = expectedTradingDate(now || new Date()); if (st.priceDate >= exp) return false;
+  const official = st.priceSource === 'TWSE' || st.priceSource === 'TPEx';
+  return !(official && st.priceFetchedAt && st.priceFetchedAt >= Date.parse(exp + 'T15:00:00+08:00'));
+}
 // src: { twse:{rows,err}, avg:{rows,err}, tpex:{rows,err} }  → 每個代號一筆結果
-const OFR = { ok:'成功取得', stale:'成功（行情日期較舊）', none:'查無資料', badcode:'股票代號無法辨識', conn:'API 連線失敗', format:'資料格式異常', dup:'代號重複，請人工確認' };
+const OFR = { ok:'成功取得', stale:'已取得，但為較早交易日', none:'官方資料沒有此代號', badcode:'股票代號無法辨識', conn:'API 連線失敗', format:'資料格式異常', dup:'代號重複，請人工確認' };
 function officialLookup(codes, src, now) {
   const exp = expectedTradingDate(now || new Date());
   const idx = (rows, market) => { const m = new Map(); (rows||[]).forEach(r => { const c = pick(r, FK.code).toUpperCase(); if (c) { if (!m.has(c)) m.set(c, []); m.get(c).push({ r, market }); } }); return m; };
@@ -320,7 +332,7 @@ function officialLookup(codes, src, now) {
     if (!/^[0-9A-Z]{4,7}$/.test(code)) return fin('badcode');
     const a = tw.get(code) || ax.get(code), b = tp.get(code);
     if (a && b) return fin('dup');
-    if (!a && !b) return (!twOk || !tpOk) ? fin('conn', { msg:'查無資料，且'+(!twOk&&!tpOk?'上市與上櫃':!twOk?'上市':'上櫃')+'資料連線失敗，無法確認' }) : fin('none');
+    if (!a && !b) return (!twOk || !tpOk) ? fin('conn', { msg:'官方資料目前無法取得（'+(!twOk&&!tpOk?'上市與上櫃':!twOk?'上市':'上櫃')+'資料連線失敗，無法確認此代號）' }) : fin('none');
     const hit = (a || b)[0], market = hit.market, row = hit.r, source = market;
     let rowP = parsePx(pick(row, FK.close)), date = parseDate(pick(row, FK.date));
     if (market === 'TWSE') {   // STOCK_DAY_ALL 若沒有日期，改用 STOCK_DAY_AVG_ALL 同一檔的日期；收盤價缺值時以 AVG_ALL 補
@@ -1357,34 +1369,39 @@ async function doClear() {
 }
 
 // ============ 官方收盤價（TWSE／TPEx） ============
-const OFFICIAL = [
-  ['twse', 'TWSE 上市收盤價', 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL'],
-  ['avg',  'TWSE 上市日期／備援', 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_AVG_ALL'],
-  ['tpex', 'TPEx 上櫃收盤價', 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes'],
-  ['tpex2','TPEx 上櫃（備援）', 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes'] ];
-async function getJSON(url) {
-  const c = new AbortController(), t = setTimeout(() => c.abort(), 25000);
-  try { const r = await fetch(url, { signal:c.signal, cache:'no-store', headers:{ accept:'application/json' } }); if (!r.ok) throw new Error('HTTP '+r.status); const j = await r.json(); if (!Array.isArray(j)) throw new Error('回傳不是資料陣列'); return j; }
-  catch (e) { throw new Error(e.name === 'AbortError' ? '逾時（25 秒）' : e instanceof TypeError ? '無法連線（網路中斷，或官方網站不允許從網頁直接讀取 CORS）' : e.message); }
-  finally { clearTimeout(t); }
-}
+// ★ 行情服務（Cloudflare Worker）網址：部署 worker.js 後，把正式網址填在這裡（只需一次，Android／iOS／桌面共用）
+// 例如 'https://xxxx.yourname.workers.dev/api/prices'；留空表示尚未設定，取得官方收盤價功能不會運作（手動輸入不受影響）
+const PRICE_API_URL = 'https://stock-price-api.paulie0102.workers.dev/api/prices';
 async function fetchOfficial() {
-  const meta = [], src = {}, run = async (k, label, url) => { try { const rows = await getJSON(url); src[k] = { rows }; meta.push({ label, url, ok:true, count:rows.length, fields:rows[0] ? Object.keys(rows[0]).join('、') : '（空）' }); }
-    catch (e) { src[k] = { rows:[], err:e.message }; meta.push({ label, url, ok:false, err:e.message }); } };
-  await Promise.all(OFFICIAL.filter(x => x[0] !== 'tpex2').map(x => run(x[0], x[1], x[2])));
-  if (src.tpex.err) { const x = OFFICIAL[3]; await run('tpex2', x[1], x[2]); if (!src.tpex2.err) src.tpex = src.tpex2; }
-  src.meta = meta; src.fetchedAt = Date.now(); return src;
+  const src = { meta:[], fetchedAt:Date.now(), twse:{rows:[],err:'未取得'}, avg:{rows:[],err:'未取得'}, tpex:{rows:[],err:'未取得'} };
+  const fail = m => { ['twse','avg','tpex'].forEach(k => src[k] = { rows:[], err:m }); src.svc = m; src.meta.push({ label:'行情服務（Worker）', ok:false, err:m }); return src; };
+  if (!PRICE_API_URL) return fail('尚未設定行情服務網址（PRICE_API_URL）。請先部署 Cloudflare Worker 並填入網址；目前仍可手動輸入股價。');
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 25000); let j;
+  try {
+    const r = await fetch(PRICE_API_URL, { signal:c.signal, cache:'no-store', credentials:'omit', headers:{ accept:'application/json' } });
+    try { j = await r.json(); } catch (e) { return fail(r.ok ? '行情資料格式異常（不是 JSON）' : '行情服務回應錯誤（HTTP '+r.status+'）'); }
+    if (!j || typeof j !== 'object' || !j.sources) return fail(r.ok ? '行情資料格式異常（缺少 sources）' : '行情服務回應錯誤（HTTP '+r.status+'）'+(j && j.error ? '：'+j.error : ''));
+  } catch (e) { return fail(e.name === 'AbortError' ? '查詢逾時，請稍後重試' : '行情服務目前無法連線'); }
+  finally { clearTimeout(t); }
+  const S0 = j.sources, take = (k, label, o) => { const ok = o && o.success === true && Array.isArray(o.rows);
+    src.meta.push(ok ? { label, ok:true, count:o.rows.length, fields:o.rows[0] ? Object.keys(o.rows[0]).join('、') : '（空）' } : { label, ok:false, err:'官方資料目前無法取得'+(o && o.error ? '：'+o.error : '') });
+    return ok ? { rows:o.rows } : { rows:[], err:(o && o.error) || '官方資料目前無法取得' }; };
+  src.twse = take('twse', 'TWSE 上市收盤價', S0.twse); src.avg = take('avg', 'TWSE 上市日期／備援', S0.avg);
+  src.tpex = take('tpex', 'TPEx 上櫃收盤價', S0.tpex);
+  if (src.tpex.err && S0.tpexFallback) { const f = take('tpex2', 'TPEx 上櫃（備援）', S0.tpexFallback); if (!f.err) src.tpex = f; }
+  const ts = Date.parse(j.fetchedAt); if (ts > 0 && ts <= Date.now() + 60000) src.fetchedAt = ts;
+  return src;
 }
 let OF = null;
 async function openOfficial(onlyId) {
   const list = onlyId ? [getStock(S,onlyId)] : activeStocks(S); if (!list.length) return toast('請先新增股票');
-  OF = { list, res:null }; openModal('取得官方收盤價', '<p class="mut">正在查詢證交所與櫃買中心…（最多約 25 秒）</p>');
+  OF = { list, res:null }; openModal('取得官方收盤價', '<p class="mut">正在透過行情服務查詢證交所與櫃買中心…<br>網路較慢時最多約 25 秒，請稍候。</p>');
   const src = await fetchOfficial(); if (!OF) return;
   OF.src = src; OF.res = officialLookup(list.map(s => s.code), src, new Date()); drawOfficial();
 }
 function drawOfficial() {
   const { list, res, src } = OF, okCount = res.filter(r => r.status === 'ok' || r.status === 'stale').length;
-  openModal('官方收盤價查詢結果', res.map((r,i) => { const st = list[i], good = r.status === 'ok' || r.status === 'stale';
+  openModal('官方收盤價查詢結果', (src.svc ? '<div class="note pos" style="margin-bottom:8px">⚠ '+esc(src.svc)+'</div>' : '')+res.map((r,i) => { const st = list[i], good = r.status === 'ok' || r.status === 'stale';
     return '<div class="card" style="box-shadow:none;background:var(--soft);padding:12px"><div class="row between"><b>'+stName(st)+'</b>'+(good ? '<label class="chk" style="margin:0"><input type="checkbox" id="of_'+i+'" checked>寫入</label>' : '')+'</div>'+
       '<div class="small mut">'+(r.name ? esc(r.name)+'・' : '')+(r.market ? (r.market === 'TWSE' ? '上市' : '上櫃') : '市場未知')+'</div>'+
       kv('原本股價', st.price > 0 ? px(st.price)+' 元（'+fmtYmd(st.priceDate)+'）' : '—')+(good ? kv('官方收盤價', '<b>'+px(r.price)+' 元</b>')+kv('行情日期', fmtYmd(r.date))+kv('資料來源', r.market === 'TWSE' ? 'TWSE 證交所' : 'TPEx 櫃買中心') : '')+
